@@ -32,7 +32,10 @@ Hermes is a sales integration system that connects three external systems:
 - Google Calendar API (meeting scheduling)
 
 **Glossary:**
-- **Company** = Cligency (TC2) = Organisation (Pipedrive)
+- **Company** = Cligency (TC2) = Organisation (Pipedrive). A TC2 client Hermes hasn't seen is first matched to a
+  company the callbooker made before they signed up (one with no TC2 client): by a contact with the owner's email, then
+  by company name ignoring case (`_find_unlinked_company` in `app/tc2/process.py`). Only if neither matches is a new
+  company made.
 - **Contact** = SR (TC2) = Person (Pipedrive)
 - **Deal** = Deal (Pipedrive only)
 - **Meeting** = Activity (Pipedrive)

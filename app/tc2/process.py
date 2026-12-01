@@ -1,6 +1,7 @@
 import logging
 from datetime import datetime, timedelta, timezone
 
+from sqlalchemy import func
 from sqlmodel import select
 
 from app.core.database import DBSession
@@ -121,6 +122,14 @@ async def process_tc_client(tc_client: TCClient, db: DBSession, create_deal: boo
     """
     # Get or create company
     company = db.exec(select(Company).where(Company.tc2_cligency_id == tc_client.id)).one_or_none()
+    linked_company = False
+    if not company:
+        company = _find_unlinked_company(tc_client, db)
+        if company:
+            logger.info(f'Linking company {company.id} to TC2 client {tc_client.id}')
+            company.tc2_cligency_id = tc_client.id
+            company.tc2_agency_id = tc_client.meta_agency.id
+            linked_company = True
 
     # Get admin relationships
     sales_person = None
@@ -178,6 +187,8 @@ async def process_tc_client(tc_client: TCClient, db: DBSession, create_deal: boo
         db.add(company)
         db.commit()
         db.refresh(company)
+        if linked_company:
+            primary_contact = await _process_tc_recipients(tc_client, company, db)
     else:
         # Create new company
         company = Company(
@@ -214,10 +225,7 @@ async def process_tc_client(tc_client: TCClient, db: DBSession, create_deal: boo
         db.commit()
         db.refresh(company)
         # should be done only once during company creation
-        for i, recipient in enumerate(tc_client.paid_recipients):
-            contact = await process_tc_recipient(recipient, company, db, tc_client.user.email, tc_client.user.phone)
-            if i == 0:
-                primary_contact = contact
+        primary_contact = await _process_tc_recipients(tc_client, company, db)
 
     # Create deal if requested and conditions are met
     if create_deal and not company.narc:
@@ -237,6 +245,38 @@ async def process_tc_client(tc_client: TCClient, db: DBSession, create_deal: boo
                 logger.error(f'Failed to create deal for company {company.id}: {e}')
 
     return company
+
+
+def _find_unlinked_company(tc_client: TCClient, db: DBSession) -> Company | None:
+    """
+    The company the callbooker made for a TC2 client that booked a call before signing up, so the signup doesn't make
+    a second one. As the callbooker matches a booking to a company, it is found by a contact with the owner's email,
+    then by the company's name ignoring case, the newest first. Only companies with no TC2 client are looked at, and
+    not deleted ones.
+    """
+    unlinked = select(Company).where(Company.tc2_cligency_id.is_(None), Company.is_deleted == False)  # noqa: E712
+    company = None
+    if tc_client.user.email:
+        company = db.exec(
+            unlinked.join(Contact, Contact.company_id == Company.id)
+            .where(func.lower(Contact.email) == tc_client.user.email.lower())
+            .order_by(Company.id.desc())
+        ).first()
+    if not company:
+        company = db.exec(
+            unlinked.where(func.lower(Company.name) == tc_client.meta_agency.name.lower()).order_by(Company.id.desc())
+        ).first()
+    return company
+
+
+async def _process_tc_recipients(tc_client: TCClient, company: Company, db: DBSession) -> Contact | None:
+    """Get or create a contact for each of the client's paid recipients, returning the first one's for a new deal"""
+    primary_contact = None
+    for i, recipient in enumerate(tc_client.paid_recipients):
+        contact = await process_tc_recipient(recipient, company, db, tc_client.user.email, tc_client.user.phone)
+        if i == 0:
+            primary_contact = contact
+    return primary_contact
 
 
 async def process_tc_recipient(
@@ -260,6 +300,23 @@ async def process_tc_recipient(
     # Use recipient email/phone if available, otherwise fallback to user email/phone
     contact_email = recipient.email or user_email
     contact_phone = user_phone  # Recipients don't have phone, always use user phone
+
+    if not contact and contact_email:
+        # The callbooker's contact for the same person, on a company linked to TC2 after a call was booked
+        contact = db.exec(
+            select(Contact)
+            .where(
+                Contact.company_id == company.id,
+                Contact.tc2_sr_id.is_(None),
+                func.lower(Contact.email) == contact_email.lower(),
+            )
+            .order_by(Contact.id.desc())
+        ).first()
+        if contact:
+            contact.tc2_sr_id = recipient.id
+            db.add(contact)
+            db.commit()
+            db.refresh(contact)
 
     if not contact:
         # Create new contact
