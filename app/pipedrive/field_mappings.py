@@ -73,12 +73,21 @@ _DEFAULT_DEAL_PD_FIELD_MAP = {
 
 _DEFAULT_CONTACT_PD_FIELD_MAP = {
     'hermes_id': '8c2f326b6be255cd3d5cf4ee7385eaf544a47f1d',
+    'tc2_admin_active': 'TC2_ADMIN_ACTIVE_FIELD_KEY',
+}
+
+_DEFAULT_CONTACT_PD_ENUM_OPTION_MAP = {
+    'tc2_admin_active': {
+        'yes': 0,
+        'no': 0,
+    },
 }
 
 COMPANY_PD_FIELD_MAP = _DEFAULT_COMPANY_PD_FIELD_MAP.copy()
 DEAL_PD_FIELD_MAP = _DEFAULT_DEAL_PD_FIELD_MAP.copy()
 CONTACT_PD_FIELD_MAP = _DEFAULT_CONTACT_PD_FIELD_MAP.copy()
 COMPANY_PD_ENUM_OPTION_MAP = {field: options.copy() for field, options in _DEFAULT_COMPANY_PD_ENUM_OPTION_MAP.items()}
+CONTACT_PD_ENUM_OPTION_MAP = {field: options.copy() for field, options in _DEFAULT_CONTACT_PD_ENUM_OPTION_MAP.items()}
 
 override_path = PROJECT_ROOT / 'field_mappings_override.py'
 
@@ -99,11 +108,14 @@ if os.path.exists(override_path):
         if hasattr(field_mappings_override, 'CONTACT_PD_FIELD_MAP'):
             CONTACT_PD_FIELD_MAP.update(field_mappings_override.CONTACT_PD_FIELD_MAP)
 
-        if hasattr(field_mappings_override, 'COMPANY_PD_ENUM_OPTION_MAP'):
-            for field_name, options in field_mappings_override.COMPANY_PD_ENUM_OPTION_MAP.items():
-                if field_name in COMPANY_PD_ENUM_OPTION_MAP:
-                    COMPANY_PD_ENUM_OPTION_MAP[field_name].update(options)
+        for map_name, enum_option_map in (
+            ('COMPANY_PD_ENUM_OPTION_MAP', COMPANY_PD_ENUM_OPTION_MAP),
+            ('CONTACT_PD_ENUM_OPTION_MAP', CONTACT_PD_ENUM_OPTION_MAP),
+        ):
+            for field_name, options in getattr(field_mappings_override, map_name, {}).items():
+                if field_name in enum_option_map:
+                    enum_option_map[field_name].update(options)
                 else:
-                    COMPANY_PD_ENUM_OPTION_MAP[field_name] = options.copy()
+                    enum_option_map[field_name] = options.copy()
 
         logger.info(f'Loaded field mapping overrides from {override_path}')

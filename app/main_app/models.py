@@ -237,12 +237,16 @@ class Company(SQLModel, table=True):
 class Contact(SQLModel, table=True):
     """
     Represents a contact, an individual who works at a company.
-    In TC2 this is a mix between a meta Client and SR.
-    In Pipedrive this is a Person.
+    In TC2 this is one of the company's Administrators. In Pipedrive this is a Person.
+
+    tc2_admin_active is None for a contact TC2 doesn't manage (one the callbooker or Pipedrive made), True while
+    TC2 lists them as an admin of the company and False once it stops.
     """
 
     id: Optional[int] = Field(default=None, primary_key=True)
     tc2_sr_id: Optional[int] = Field(default=None, unique=True, index=True)
+    tc2_admin_id: Optional[int] = Field(default=None, unique=True, index=True)
+    tc2_admin_active: Optional[bool] = Field(default=None)
     pd_person_id: Optional[int] = Field(default=None, unique=True, index=True)
     created: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 

@@ -26,6 +26,16 @@ class _TCSimpleRole(BaseModel):
     last_name: str
 
 
+class TCAdmin(BaseModel):
+    """One of a TC2 agency's live Administrators, one per email address, owners first"""
+
+    id: int
+    email: str
+    first_name: Optional[str] = None
+    last_name: str
+    phone: Optional[str] = None
+
+
 class _TCAgency(BaseModel):
     """TC2 Agency data"""
 
@@ -50,6 +60,8 @@ class _TCAgency(BaseModel):
     gclid_expiry_dt: Optional[datetime] = None
     signup_email: Optional[str] = None
     signup_phone: Optional[str] = None
+    # None from a TC2 that doesn't send the agency's admins yet, which leaves the company's contacts as they are
+    admins: Optional[list[TCAdmin]] = None
 
     @field_validator('price_plan')
     @classmethod
