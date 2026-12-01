@@ -4,6 +4,10 @@
 
 Sales integration system connecting TutorCruncher (TC2), Pipedrive CRM, and the Website Callbooker.
 
+**Current Manager:** Tejas Chendekar
+
+**Dependency uprevs:** monthly, on the first working day of the month. Review and merge the Dependabot PRs, tag, deploy, then check the build and deploy for errors.
+
 ## Overview
 
 Hermes synchronizes customer data between three systems:
