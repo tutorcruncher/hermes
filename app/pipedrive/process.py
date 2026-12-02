@@ -227,7 +227,7 @@ class _LinkedObjProcessor(PipedriveObjProcessor):
         if isinstance(hermes_obj, Deal) and hermes_obj.status == Deal.STATUS_DELETED:
             logger.warning(f'Not updating {record}: it is deleted')
             return None
-        if isinstance(hermes_obj, Company) and hermes_obj.narc:
+        if isinstance(hermes_obj, Company) and hermes_obj.is_purged_as_narc:
             logger.warning(f'Not updating {record}: it is NARC')
             return None
         return hermes_obj

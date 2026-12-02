@@ -361,7 +361,7 @@ def _deal_company_needing_contact(db, deal_id: int, pd_person_id: int) -> int | 
         )
         return None
     company = db.get(Company, deal.company_id)
-    if company.is_deleted or company.narc or company.price_plan not in Company.PRICE_PLANS:
+    if company.is_deleted or company.is_purged_as_narc or company.price_plan not in Company.PRICE_PLANS:
         # A later booking that needs a new deal for this company would fail on its price plan
         logger.info(
             f'Not adding Pipedrive person {pd_person_id} to deal {deal_id}: company {company.id} is deleted, '

@@ -68,8 +68,7 @@ async def tc2_callback(
 
                     if company:
                         # Queue background task to sync to Pipedrive
-                        # A company that booked a sales call keeps its org, with the call and its deal
-                        if company.narc and not company.has_booked_call:
+                        if company.is_purged_as_narc:
                             background_tasks.add_task(purge_company_from_pipedrive, company.id)
                         else:
                             background_tasks.add_task(sync_company_to_pipedrive, company.id)

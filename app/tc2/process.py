@@ -253,20 +253,21 @@ async def process_tc_client(tc_client: TCClient, db: DBSession, create_deal: boo
 
 def _find_unlinked_company(tc_client: TCClient, db: DBSession) -> Company | None:
     """
-    The company Hermes already has for a new TC2 client, from a call booking or made by sales in Pipedrive, so the
-    signup doesn't make a second one. It is the newest company with a live contact that has the owner's email, else
-    the one company with the same name, ignoring case, that booked a sales call in the last LINK_BY_NAME_WITHIN; two
-    or more with that name match none. Only live companies with no TC2 client are looked at, and none for a NARC or
-    terminated client.
+    The company a call booking made for a new TC2 client, so the signup doesn't make a second one. It is the company of
+    the newest live contact with the owner's email, else the one company with the same name, ignoring case, that
+    booked a sales call in the last LINK_BY_NAME_WITHIN; two or more with that name match none. Only live companies
+    that booked a call and have no TC2 client are looked at, and none for a NARC or terminated client.
     """
     if tc_client.meta_agency.narc or tc_client.meta_agency.status == Company.STATUS_TERMINATED:
         return None
-    unlinked = select(Company).where(Company.tc2_cligency_id.is_(None), Company.is_deleted.is_(False))
+    unlinked = select(Company).where(
+        Company.tc2_cligency_id.is_(None), Company.is_deleted.is_(False), Company.has_booked_call.is_(True)
+    )
     if tc_client.user.email:
         company = db.exec(
             unlinked.join(Contact, Contact.company_id == Company.id)
             .where(Contact.is_deleted.is_(False), func.lower(Contact.email) == func.lower(tc_client.user.email))
-            .order_by(Company.id.desc())
+            .order_by(Contact.id.desc())
             .limit(1)
         ).first()
         if company:
@@ -298,10 +299,11 @@ def _link_company(
     """
     Give a company found by _find_unlinked_company its TC2 client. It keeps its name and sales person, which sales
     own, and gets TC2's country, website, support person and BDR where it has none, as do its open deals, one of which
-    becomes the trial's deal.
+    becomes the trial's deal. It takes TC2's created date, as a new company would, which the support round-robin reads.
     """
     company.tc2_cligency_id = tc_client.id
     company.tc2_agency_id = tc_client.meta_agency.id
+    company.created = tc_client.meta_agency.created
     company.country = company.country or tc_client.meta_agency.country
     company.website = company.website or tc_client.meta_agency.website
     if not company.support_person_id and support_person:
@@ -349,8 +351,8 @@ async def process_tc_recipient(
     contact_phone = user_phone  # Recipients don't have phone, always use user phone
 
     if not contact and contact_email:
-        # The same person's contact on a company just linked to the TC2 client, made by a call booking or by sales. It
-        # takes TC2's name and phone, as a new contact would.
+        # The booker's contact on a company just linked to the TC2 client, which takes TC2's name and phone only where
+        # it has none
         contact = db.exec(
             select(Contact)
             .where(
@@ -364,9 +366,9 @@ async def process_tc_recipient(
         ).first()
         if contact:
             contact.tc2_sr_id = recipient.id
-            contact.first_name = recipient.first_name[:255] if recipient.first_name else contact.first_name
-            contact.last_name = recipient.last_name[:255] if recipient.last_name else contact.last_name
-            contact.phone = contact_phone[:255] if contact_phone else contact.phone
+            contact.first_name = contact.first_name or (recipient.first_name[:255] if recipient.first_name else None)
+            contact.last_name = contact.last_name or (recipient.last_name[:255] if recipient.last_name else None)
+            contact.phone = contact.phone or (contact_phone[:255] if contact_phone else None)
             db.add(contact)
             db.commit()
             db.refresh(contact)
@@ -386,6 +388,6 @@ async def process_tc_recipient(
         db.commit()
         db.refresh(contact)
 
-    # we return contact back without updating it if it already exists
+    # a contact already linked to the TC2 student is returned as it is
 
     return contact
