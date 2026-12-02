@@ -47,12 +47,18 @@ def _update_syncable_fields(company: Company, tc_client: TCClient):
         setattr(company, field, value)
 
 
-def _close_open_deals_if_narc_or_terminated(company: Company, db: DBSession):
+def _open_deals(company: Company, db: DBSession) -> list[Deal]:
+    """The company's open deals"""
+    return list(db.exec(select(Deal).where(Deal.company_id == company.id, Deal.status == Deal.STATUS_OPEN)).all())
+
+
+def _close_open_deals_if_narc_or_terminated(company: Company, db: DBSession, was_narc: bool):
     """
-    Close all open deals for a company if it's marked as NARC or terminated.
+    Close all open deals for a company that is terminated, or that has just been marked NARC. A NARC company that
+    booked a sales call keeps its Pipedrive org, so deals sales reopen or add on it afterwards are left open.
     """
-    if company.narc or company.tc2_status == 'terminated':
-        open_deals = db.exec(select(Deal).where(Deal.company_id == company.id, Deal.status == Deal.STATUS_OPEN)).all()
+    if (company.narc and not was_narc) or company.tc2_status == 'terminated':
+        open_deals = _open_deals(company, db)
         for deal in open_deals:
             deal.status = Deal.STATUS_LOST
             db.add(deal)
@@ -68,7 +74,7 @@ def _copy_questionnaire_to_open_deals(company: Company, db: DBSession):
     Copy the company's signup questionnaire onto its open deals. TC2 saves the questionnaire in a second write after
     the agency exists, so the first webhook has already created the deal without it. Closed deals are left as they are.
     """
-    open_deals = db.exec(select(Deal).where(Deal.company_id == company.id, Deal.status == Deal.STATUS_OPEN)).all()
+    open_deals = _open_deals(company, db)
     for deal in open_deals:
         deal.signup_questionnaire = company.signup_questionnaire
         db.add(deal)
@@ -81,7 +87,7 @@ def _copy_tc2_status_to_open_deals(company: Company, db: DBSession):
     Copy the company's TC2 status onto its open deals, as the deal's copy is otherwise only set when the deal is
     created. Closed deals are left as they are.
     """
-    open_deals = db.exec(select(Deal).where(Deal.company_id == company.id, Deal.status == Deal.STATUS_OPEN)).all()
+    open_deals = _open_deals(company, db)
     for deal in open_deals:
         deal.tc2_status = company.tc2_status
         db.add(deal)
@@ -170,11 +176,12 @@ async def process_tc_client(tc_client: TCClient, db: DBSession, create_deal: boo
     if company:
         old_questionnaire = company.signup_questionnaire
         old_tc2_status = company.tc2_status
+        was_narc = company.narc
         _update_syncable_fields(company, tc_client)
         # Copied before the deals are closed, so a terminated company's lost deals say terminated too
         if company.tc2_status != old_tc2_status:
             _copy_tc2_status_to_open_deals(company, db)
-        _close_open_deals_if_narc_or_terminated(company, db)
+        _close_open_deals_if_narc_or_terminated(company, db, was_narc)
         if company.signup_questionnaire and company.signup_questionnaire != old_questionnaire:
             _copy_questionnaire_to_open_deals(company, db)
 
@@ -283,13 +290,15 @@ def _find_unlinked_company(tc_client: TCClient, db: DBSession) -> Company | None
         .exists()
     )
     named = db.exec(
-        unlinked.where(
-            recent_sales_call, func.lower(Company.name) == func.lower(tc_client.meta_agency.name[:255])
-        ).limit(2)
+        unlinked.where(recent_sales_call, func.lower(Company.name) == func.lower(tc_client.meta_agency.name[:255]))
+        .order_by(Company.id)
+        .limit(2)
     ).all()
     if len(named) == 1:
         logger.info(f'Linking company {named[0].id} to TC2 client {tc_client.id} by name')
         return named[0]
+    elif named:
+        logger.info(f'Not linking TC2 client {tc_client.id} by name: companies {[c.id for c in named]} share it')
     return None
 
 
@@ -310,7 +319,7 @@ def _link_company(
         company.support_person_id = support_person.id
     if not company.bdr_person_id and bdr_person:
         company.bdr_person_id = bdr_person.id
-    open_deals = db.exec(select(Deal).where(Deal.company_id == company.id, Deal.status == Deal.STATUS_OPEN)).all()
+    open_deals = _open_deals(company, db)
     for deal in open_deals:
         deal.support_person_id = deal.support_person_id or company.support_person_id
         deal.bdr_person_id = deal.bdr_person_id or company.bdr_person_id

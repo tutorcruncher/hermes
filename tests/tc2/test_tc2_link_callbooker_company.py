@@ -261,6 +261,8 @@ class TestLinkCallbookerCompany:
             bdr_person_id=test_admin.id,
             website='https://booked.dinotutors.com',
         )
+        signed_up = datetime.now(timezone.utc) - timedelta(days=2)
+        client_data['meta_agency']['created'] = signed_up.isoformat()
 
         post_client_webhook(client, client_data)
 
@@ -280,7 +282,7 @@ class TestLinkCallbookerCompany:
             'narc': False,
             'paid_invoice_count': 0,
         }
-        assert company.created.date() == datetime.now(timezone.utc).date()
+        assert company.created.replace(tzinfo=None) == signed_up.replace(tzinfo=None)
         assert contacts(db, booked.id) == [
             owner_dict(id=booker.id, first_name='Ollie', last_name='O', email='Olive@DinoTutors.com', phone='+1999')
         ]
@@ -488,9 +490,12 @@ class TestLinkCallbookerCompany:
         ]
 
     async def test_two_booked_companies_with_the_name_are_not_linked(
-        self, mock_sync, client, db, test_admin, test_config, rep, support, bdr, client_data
+        self, mock_sync, client, db, test_admin, test_config, rep, support, bdr, client_data, caplog
     ):
-        """When two companies booked a call under the signup's name, neither is surely theirs, so a new one is made"""
+        """
+        When two companies booked a call under the signup's name, neither is surely theirs, so a new one is made and
+        the log says why
+        """
         older = booked_company(db, rep)
         newer = booked_company(db, rep, name='dino tutors')
 
@@ -501,6 +506,7 @@ class TestLinkCallbookerCompany:
             company_dict(id=newer.id, name='dino tutors', sales_person_id=rep.id),
             created_dict(test_admin, support, bdr),
         ]
+        assert f'Not linking TC2 client 123 by name: companies {[older.id, newer.id]} share it' in caplog.text
 
     async def test_company_of_another_tc2_client_is_not_linked(
         self, mock_sync, client, db, test_admin, test_config, rep, support, bdr, client_data
@@ -601,11 +607,19 @@ class TestLinkCallbookerCompany:
     ):
         """
         A linked company that booked a sales call, marked NARC after it signed up, isn't purged from Pipedrive: its
-        open deals are closed and it is synced as usual
+        open deals are closed when it is marked, it is synced as usual, and a deal sales add afterwards stays open
         """
         booked, booker, deal = booked_company_with_deal(db, rep, test_pipeline)
         post_client_webhook(client, client_data)
         client_data['meta_agency']['narc'] = True
+        post_client_webhook(client, client_data)
+        later_deal = DealFactory.create_with_db(
+            db,
+            company_id=booked.id,
+            admin_id=rep.id,
+            pipeline_id=test_pipeline.id,
+            stage_id=test_pipeline.dft_entry_stage_id,
+        )
 
         post_client_webhook(client, client_data)
 
@@ -619,9 +633,10 @@ class TestLinkCallbookerCompany:
                 support_person_id=support.id,
                 bdr_person_id=bdr.id,
                 website='https://dinotutors.com',
-            )
+            ),
+            deal_dict(id=later_deal.id, company_id=booked.id, contact_id=None),
         ]
-        assert mock_sync.call_args_list == [call(booked.id), call(booked.id)]
+        assert mock_sync.call_args_list == [call(booked.id), call(booked.id), call(booked.id)]
         mock_purge.assert_not_called()
 
     async def test_terminated_signup_is_not_linked(
@@ -769,4 +784,45 @@ class TestLinkCallbookerCompany:
             'email': next_support.email,
             'tc2_admin_id': 23,
             'pd_owner_id': next_support.pd_owner_id,
+        }
+
+    async def test_signup_without_support_person_or_bdr_is_linked(self, mock_sync, client, db, rep, client_data):
+        """A signup TC2 gave no support person or BDR is linked, leaving the company with neither"""
+        booked = CompanyFactory.create_with_db(db, name='Dino Tutors', has_booked_call=True, sales_person_id=rep.id)
+        ContactFactory.create_with_db(db, company_id=booked.id, email='olive@dinotutors.com')
+        del client_data['associated_admin']
+        del client_data['bdr_person']
+
+        post_client_webhook(client, client_data)
+
+        assert companies(db) == [linked_dict(id=booked.id, sales_person_id=rep.id)]
+        mock_sync.assert_called_once_with(booked.id)
+
+    async def test_sales_rotation_continues_from_the_booking_rep(self, mock_sync, client, db, test_config, client_data):
+        """
+        A linked company keeps the rep who took the call and is the newest company of its plan, so the next signup is
+        offered the sales person after that rep, whoever TC2 picked for this signup
+        """
+        booking_rep = AdminFactory.create_with_db(db, tc2_admin_id=24, sells_payg=True, sells_gb=True)
+        next_rep = AdminFactory.create_with_db(db, tc2_admin_id=25, sells_payg=True, sells_gb=True)
+        booked = CompanyFactory.create_with_db(
+            db,
+            name='Dino Tutors',
+            has_booked_call=True,
+            sales_person_id=booking_rep.id,
+            created=datetime.now(timezone.utc) - timedelta(days=30),
+        )
+        ContactFactory.create_with_db(db, company_id=booked.id, email='olive@dinotutors.com')
+
+        post_client_webhook(client, client_data)
+        r = client.get(client.app.url_path_for('choose-sales-person'), params={'plan': 'payg', 'country_code': 'GB'})
+
+        assert r.status_code == 200
+        assert r.json() == {
+            'id': next_rep.id,
+            'first_name': next_rep.first_name,
+            'last_name': next_rep.last_name,
+            'email': next_rep.email,
+            'tc2_admin_id': 25,
+            'pd_owner_id': next_rep.pd_owner_id,
         }
