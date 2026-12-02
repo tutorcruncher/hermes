@@ -7,15 +7,39 @@ from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from dirty_equals import IsInt
+from fastapi.testclient import TestClient
 from sqlmodel import select
 
-from app.main_app.models import Company, Contact, Deal
-from tests.factories import CompanyFactory, ContactFactory, DealFactory
+from app.core.database import DBSession
+from app.main_app.models import Admin, Company, Contact, Deal, Pipeline
+from tests.factories import AdminFactory, CompanyFactory, ContactFactory, DealFactory
 from tests.helpers import tc2_webhook
+
+SUPPORT_TC2_ADMIN_ID = 21
+BDR_TC2_ADMIN_ID = 22
 
 
 @pytest.fixture
-def client_data(test_admin) -> dict:
+def rep(db: DBSession) -> Admin:
+    """The sales person who took the booked call, who isn't the one TC2 assigned"""
+    return AdminFactory.create_with_db(db, tc2_admin_id=20)
+
+
+@pytest.fixture
+def support(db: DBSession) -> Admin:
+    """The support person TC2 assigned"""
+    return AdminFactory.create_with_db(db, tc2_admin_id=SUPPORT_TC2_ADMIN_ID)
+
+
+@pytest.fixture
+def bdr(db: DBSession) -> Admin:
+    """The BDR TC2 assigned"""
+    return AdminFactory.create_with_db(db, tc2_admin_id=BDR_TC2_ADMIN_ID)
+
+
+@pytest.fixture
+def client_data(test_admin, support, bdr) -> dict:
     """The TC2 Client webhook subject for Dino Tutors' signup, a new trial company"""
     return {
         'model': 'Client',
@@ -33,48 +57,129 @@ def client_data(test_admin) -> dict:
         'user': {'first_name': None, 'last_name': 'Dino Tutors', 'email': 'olive@dinotutors.com', 'phone': '+4411'},
         'status': 'live',
         'sales_person': {'id': test_admin.tc2_admin_id},
+        'associated_admin': {'id': SUPPORT_TC2_ADMIN_ID},
+        'bdr_person': {'id': BDR_TC2_ADMIN_ID},
         'paid_recipients': [{'id': 789, 'first_name': 'Olive', 'last_name': 'Owner', 'email': None}],
     }
 
 
-def post_client_webhook(client, client_data: dict) -> None:
+def post_client_webhook(client: TestClient, client_data: dict) -> None:
+    """Send TC2's Client webhook for the signup"""
     data = {'events': [{'action': 'CREATED_A_CLIENT', 'verb': 'verb', 'subject': client_data}], '_request_time': 1}
     r = client.post(client.app.url_path_for('tc2-callback'), **tc2_webhook(data))
     assert r.status_code == 200
     assert r.json() == {'status': 'ok'}
 
 
-def companies(db) -> list[dict]:
-    db.expire_all()
-    return [
-        c.model_dump(include={'id', 'name', 'tc2_cligency_id', 'tc2_agency_id', 'sales_person_id'})
-        for c in db.exec(select(Company).order_by(Company.id)).all()
-    ]
+COMPANY_FIELDS = {
+    'id',
+    'name',
+    'country',
+    'website',
+    'tc2_cligency_id',
+    'tc2_agency_id',
+    'sales_person_id',
+    'support_person_id',
+    'bdr_person_id',
+}
 
 
-def contacts(db, company_id: int) -> list[dict]:
+def companies(db: DBSession) -> list[dict]:
+    """Every company, oldest first"""
+    db.expire_all()
+    return [c.model_dump(include=COMPANY_FIELDS) for c in db.exec(select(Company).order_by(Company.id)).all()]
+
+
+def company_dict(**kwargs) -> dict:
+    """A company as companies() gives it, with no TC2 client, sales person or support person"""
+    return {
+        'id': IsInt(),
+        'name': 'Dino Tutors',
+        'country': 'GB',
+        'website': None,
+        'tc2_cligency_id': None,
+        'tc2_agency_id': None,
+        'sales_person_id': None,
+        'support_person_id': None,
+        'bdr_person_id': None,
+        **kwargs,
+    }
+
+
+def linked_dict(**kwargs) -> dict:
+    """A company as companies() gives it once it has the signup's TC2 client"""
+    return company_dict(website='https://dinotutors.com', tc2_cligency_id=123, tc2_agency_id=456, **kwargs)
+
+
+def contacts(db: DBSession, company_id: int) -> list[dict]:
+    """The company's contacts, oldest first"""
     db.expire_all()
     return [
-        c.model_dump(include={'id', 'email', 'tc2_sr_id'})
+        c.model_dump(include={'id', 'first_name', 'last_name', 'email', 'phone', 'tc2_sr_id', 'is_deleted'})
         for c in db.exec(select(Contact).where(Contact.company_id == company_id).order_by(Contact.id)).all()
     ]
 
 
+def owner_dict(**kwargs) -> dict:
+    """The owner's contact as contacts() gives it, made from the signup's student"""
+    return {
+        'id': IsInt(),
+        'first_name': 'Olive',
+        'last_name': 'Owner',
+        'email': 'olive@dinotutors.com',
+        'phone': '+4411',
+        'tc2_sr_id': 789,
+        'is_deleted': False,
+        **kwargs,
+    }
+
+
+def deals(db: DBSession) -> list[dict]:
+    """Every deal, oldest first"""
+    db.expire_all()
+    return [
+        d.model_dump(include={'id', 'company_id', 'contact_id', 'status'})
+        for d in db.exec(select(Deal).order_by(Deal.id)).all()
+    ]
+
+
+def booked_company_with_deal(db: DBSession, rep: Admin, pipeline: Pipeline) -> tuple[Company, Contact, Deal]:
+    """A company the callbooker made for Dino Tutors, with the owner's contact and the booking's open deal"""
+    booked = CompanyFactory.create_with_db(db, name='Dino Tutors', has_booked_call=True, sales_person_id=rep.id)
+    booker = ContactFactory.create_with_db(db, company_id=booked.id, email='olive@dinotutors.com')
+    deal = DealFactory.create_with_db(
+        db,
+        company_id=booked.id,
+        admin_id=rep.id,
+        contact_id=booker.id,
+        pipeline_id=pipeline.id,
+        stage_id=pipeline.dft_entry_stage_id,
+    )
+    return booked, booker, deal
+
+
 @patch('app.tc2.views.sync_company_to_pipedrive', new_callable=AsyncMock)
 class TestLinkCallbookerCompany:
+    """A signup is linked to the company its booking made, and only when that company is surely theirs"""
+
     async def test_booked_company_found_by_email_is_linked(
-        self, mock_sync, client, db, test_admin, test_pipeline, client_data
+        self, mock_sync, client, db, test_admin, test_pipeline, rep, support, client_data
     ):
         """
-        The company whose contact has the owner's email gets the TC2 client, keeping its name, sales person and deal,
-        and that contact becomes the owner's student contact rather than a second person
+        The company whose contact has the owner's email gets the TC2 client and TC2's name, country, website and
+        support person, keeping its sales person, BDR and deal; that contact becomes the owner's, with TC2's name
+        and phone, rather than a second person
         """
-        booked = CompanyFactory.create_with_db(db, name='Dino Tutoring', sales_person_id=test_admin.id)
-        booker = ContactFactory.create_with_db(db, company_id=booked.id, email='Olive@DinoTutors.com')
+        booked = CompanyFactory.create_with_db(
+            db, name='Dino Tutoring', country='US', has_booked_call=True, sales_person_id=rep.id, bdr_person_id=rep.id
+        )
+        booker = ContactFactory.create_with_db(
+            db, company_id=booked.id, first_name='Ollie', last_name='O', email='Olive@DinoTutors.com', phone='+1999'
+        )
         deal = DealFactory.create_with_db(
             db,
             company_id=booked.id,
-            admin_id=test_admin.id,
+            admin_id=rep.id,
             contact_id=booker.id,
             pipeline_id=test_pipeline.id,
             stage_id=test_pipeline.dft_entry_stage_id,
@@ -83,87 +188,279 @@ class TestLinkCallbookerCompany:
         post_client_webhook(client, client_data)
 
         assert companies(db) == [
-            {
-                'id': booked.id,
-                'name': 'Dino Tutoring',
-                'tc2_cligency_id': 123,
-                'tc2_agency_id': 456,
-                'sales_person_id': test_admin.id,
-            }
+            linked_dict(id=booked.id, sales_person_id=rep.id, support_person_id=support.id, bdr_person_id=rep.id)
         ]
-        assert contacts(db, booked.id) == [{'id': booker.id, 'email': 'Olive@DinoTutors.com', 'tc2_sr_id': 789}]
-        assert [d.id for d in db.exec(select(Deal)).all()] == [deal.id]
+        assert contacts(db, booked.id) == [owner_dict(id=booker.id, email='Olive@DinoTutors.com')]
+        assert deals(db) == [
+            {'id': deal.id, 'company_id': booked.id, 'contact_id': booker.id, 'status': Deal.STATUS_OPEN}
+        ]
         mock_sync.assert_called_once_with(booked.id)
 
     async def test_booked_company_found_by_name_is_linked(
-        self, mock_sync, client, db, test_admin, test_config, client_data
+        self, mock_sync, client, db, test_config, rep, bdr, client_data
     ):
-        """A company with the same name, ignoring case, gets the TC2 client, and the owner becomes a new contact"""
-        booked = CompanyFactory.create_with_db(db, name='DINO tutors', sales_person_id=test_admin.id)
+        """
+        The one company that booked a call under the same name, ignoring case, gets the TC2 client and TC2's BDR,
+        keeping its support person, and the owner becomes a new contact
+        """
+        booked = CompanyFactory.create_with_db(
+            db, name='DINO tutors', has_booked_call=True, sales_person_id=rep.id, support_person_id=rep.id
+        )
         booker = ContactFactory.create_with_db(db, company_id=booked.id, email='sue@dinotutors.com')
 
         post_client_webhook(client, client_data)
 
-        [company] = companies(db)
-        assert company == {
-            'id': booked.id,
-            'name': 'DINO tutors',
-            'tc2_cligency_id': 123,
-            'tc2_agency_id': 456,
-            'sales_person_id': test_admin.id,
-        }
-        new_contact = db.exec(select(Contact).where(Contact.tc2_sr_id == 789)).one()
-        assert contacts(db, booked.id) == [
-            {'id': booker.id, 'email': 'sue@dinotutors.com', 'tc2_sr_id': None},
-            {'id': new_contact.id, 'email': 'olive@dinotutors.com', 'tc2_sr_id': 789},
+        assert companies(db) == [
+            linked_dict(id=booked.id, sales_person_id=rep.id, support_person_id=rep.id, bdr_person_id=bdr.id)
         ]
+        assert contacts(db, booked.id) == [
+            {
+                'id': booker.id,
+                'first_name': 'Test',
+                'last_name': booker.last_name,
+                'email': 'sue@dinotutors.com',
+                'phone': None,
+                'tc2_sr_id': None,
+                'is_deleted': False,
+            },
+            owner_dict(),
+        ]
+        mock_sync.assert_called_once_with(booked.id)
 
     async def test_email_match_is_preferred_to_name_match(
-        self, mock_sync, client, db, test_admin, test_pipeline, client_data
+        self, mock_sync, client, db, test_admin, test_pipeline, rep, support, bdr, client_data
     ):
-        named = CompanyFactory.create_with_db(db, name='Dino Tutors', sales_person_id=test_admin.id)
-        booked = CompanyFactory.create_with_db(db, name='Olive Tutoring', sales_person_id=test_admin.id)
-        ContactFactory.create_with_db(db, company_id=booked.id, email='olive@dinotutors.com')
+        """
+        A company with the owner's contact is linked even when it booked no call, as sales made it in Pipedrive,
+        and a booked company with the signup's name is left alone
+        """
+        named = CompanyFactory.create_with_db(db, name='Dino Tutors', has_booked_call=True, sales_person_id=rep.id)
+        from_pipedrive = CompanyFactory.create_with_db(db, name='Olive Tutoring', sales_person_id=rep.id)
+        ContactFactory.create_with_db(db, company_id=from_pipedrive.id, email='olive@dinotutors.com')
         DealFactory.create_with_db(
             db,
-            company_id=booked.id,
-            admin_id=test_admin.id,
+            company_id=from_pipedrive.id,
+            admin_id=rep.id,
             pipeline_id=test_pipeline.id,
             stage_id=test_pipeline.dft_entry_stage_id,
         )
 
         post_client_webhook(client, client_data)
 
-        assert [(c['id'], c['tc2_cligency_id']) for c in companies(db)] == [(named.id, None), (booked.id, 123)]
+        assert companies(db) == [
+            company_dict(id=named.id, sales_person_id=rep.id),
+            linked_dict(
+                id=from_pipedrive.id, sales_person_id=rep.id, support_person_id=support.id, bdr_person_id=bdr.id
+            ),
+        ]
 
-    async def test_newest_name_match_is_linked(self, mock_sync, client, db, test_admin, test_config, client_data):
-        older = CompanyFactory.create_with_db(db, name='Dino Tutors', sales_person_id=test_admin.id)
-        newer = CompanyFactory.create_with_db(db, name='Dino Tutors', sales_person_id=test_admin.id)
+    async def test_company_that_booked_no_call_is_not_linked_by_name(
+        self, mock_sync, client, db, test_admin, test_config, rep, support, bdr, client_data
+    ):
+        """A company with the signup's name that never booked a call, such as one sales made, isn't theirs"""
+        other = CompanyFactory.create_with_db(db, name='Dino Tutors', sales_person_id=rep.id)
 
         post_client_webhook(client, client_data)
 
-        assert [(c['id'], c['tc2_cligency_id']) for c in companies(db)] == [(older.id, None), (newer.id, 123)]
+        assert companies(db) == [
+            company_dict(id=other.id, sales_person_id=rep.id),
+            linked_dict(sales_person_id=test_admin.id, support_person_id=support.id, bdr_person_id=bdr.id),
+        ]
+
+    async def test_two_booked_companies_with_the_name_are_not_linked(
+        self, mock_sync, client, db, test_admin, test_config, rep, support, bdr, client_data
+    ):
+        """When two companies booked a call under the signup's name, neither is surely theirs, so a new one is made"""
+        older = CompanyFactory.create_with_db(db, name='Dino Tutors', has_booked_call=True, sales_person_id=rep.id)
+        newer = CompanyFactory.create_with_db(db, name='dino tutors', has_booked_call=True, sales_person_id=rep.id)
+
+        post_client_webhook(client, client_data)
+
+        assert companies(db) == [
+            company_dict(id=older.id, sales_person_id=rep.id),
+            company_dict(id=newer.id, name='dino tutors', sales_person_id=rep.id),
+            linked_dict(sales_person_id=test_admin.id, support_person_id=support.id, bdr_person_id=bdr.id),
+        ]
 
     async def test_company_of_another_tc2_client_is_not_linked(
-        self, mock_sync, client, db, test_admin, test_config, client_data
+        self, mock_sync, client, db, test_admin, test_config, rep, support, bdr, client_data
     ):
-        """A company with the same name that already has a TC2 client is another company, so a new one is made"""
+        """A company with the owner's contact and the name that already has a TC2 client is another company"""
         other = CompanyFactory.create_with_db(
-            db, name='Dino Tutors', sales_person_id=test_admin.id, tc2_cligency_id=999, tc2_agency_id=998
+            db, name='Dino Tutors', has_booked_call=True, sales_person_id=rep.id, tc2_cligency_id=999, tc2_agency_id=998
         )
         ContactFactory.create_with_db(db, company_id=other.id, email='olive@dinotutors.com')
 
         post_client_webhook(client, client_data)
 
-        [first, created] = companies(db)
-        assert (first['id'], first['tc2_cligency_id']) == (other.id, 999)
-        assert (created['name'], created['tc2_cligency_id']) == ('Dino Tutors', 123)
+        assert companies(db) == [
+            company_dict(id=other.id, sales_person_id=rep.id, tc2_cligency_id=999, tc2_agency_id=998),
+            linked_dict(sales_person_id=test_admin.id, support_person_id=support.id, bdr_person_id=bdr.id),
+        ]
 
-    async def test_deleted_company_is_not_linked(self, mock_sync, client, db, test_admin, test_config, client_data):
-        deleted = CompanyFactory.create_with_db(db, name='Dino Tutors', sales_person_id=test_admin.id, is_deleted=True)
+    async def test_deleted_company_is_not_linked(
+        self, mock_sync, client, db, test_admin, test_config, rep, support, bdr, client_data
+    ):
+        """A booked company with the name and the owner's contact that was deleted isn't linked"""
+        deleted = CompanyFactory.create_with_db(
+            db, name='Dino Tutors', has_booked_call=True, sales_person_id=rep.id, is_deleted=True
+        )
+        ContactFactory.create_with_db(db, company_id=deleted.id, email='olive@dinotutors.com')
 
         post_client_webhook(client, client_data)
 
-        [first, created] = companies(db)
-        assert (first['id'], first['tc2_cligency_id']) == (deleted.id, None)
-        assert (created['name'], created['tc2_cligency_id']) == ('Dino Tutors', 123)
+        assert companies(db) == [
+            company_dict(id=deleted.id, sales_person_id=rep.id),
+            linked_dict(sales_person_id=test_admin.id, support_person_id=support.id, bdr_person_id=bdr.id),
+        ]
+
+    async def test_deleted_contact_is_neither_matched_nor_adopted(
+        self, mock_sync, client, db, test_config, rep, support, bdr, client_data
+    ):
+        """
+        A deleted contact with the owner's email doesn't make its company theirs, and isn't made the owner's contact
+        on the company linked by name
+        """
+        merged_away = CompanyFactory.create_with_db(db, name='Olive Tutoring', sales_person_id=rep.id)
+        ContactFactory.create_with_db(db, company_id=merged_away.id, email='olive@dinotutors.com', is_deleted=True)
+        booked = CompanyFactory.create_with_db(db, name='Dino Tutors', has_booked_call=True, sales_person_id=rep.id)
+        deleted_contact = ContactFactory.create_with_db(
+            db, company_id=booked.id, first_name='Old', last_name='Olive', email='olive@dinotutors.com', is_deleted=True
+        )
+
+        post_client_webhook(client, client_data)
+
+        assert companies(db) == [
+            company_dict(id=merged_away.id, name='Olive Tutoring', sales_person_id=rep.id),
+            linked_dict(id=booked.id, sales_person_id=rep.id, support_person_id=support.id, bdr_person_id=bdr.id),
+        ]
+        assert contacts(db, booked.id) == [
+            {
+                'id': deleted_contact.id,
+                'first_name': 'Old',
+                'last_name': 'Olive',
+                'email': 'olive@dinotutors.com',
+                'phone': None,
+                'tc2_sr_id': None,
+                'is_deleted': True,
+            },
+            owner_dict(),
+        ]
+
+    @patch('app.tc2.views.purge_company_from_pipedrive', new_callable=AsyncMock)
+    async def test_narc_signup_is_not_linked(
+        self, mock_purge, mock_sync, client, db, test_admin, test_pipeline, rep, support, bdr, client_data
+    ):
+        """
+        A NARC client gets a company of its own, which is purged from Pipedrive, so the booked company and its open
+        deal are left alone
+        """
+        booked, booker, deal = booked_company_with_deal(db, rep, test_pipeline)
+        client_data['meta_agency']['narc'] = True
+
+        post_client_webhook(client, client_data)
+
+        [booked_company, created] = companies(db)
+        assert [booked_company, created] == [
+            company_dict(id=booked.id, sales_person_id=rep.id),
+            linked_dict(sales_person_id=test_admin.id, support_person_id=support.id, bdr_person_id=bdr.id),
+        ]
+        assert deals(db) == [
+            {'id': deal.id, 'company_id': booked.id, 'contact_id': booker.id, 'status': Deal.STATUS_OPEN}
+        ]
+        mock_purge.assert_called_once_with(created['id'])
+        mock_sync.assert_not_called()
+
+    async def test_terminated_signup_is_not_linked(
+        self, mock_sync, client, db, test_admin, test_pipeline, rep, support, bdr, client_data
+    ):
+        """
+        A terminated client gets a company of its own, as linking would close the booked company's open deals, so
+        the booked company and its deal are left alone
+        """
+        booked, booker, deal = booked_company_with_deal(db, rep, test_pipeline)
+        client_data['meta_agency']['status'] = Company.STATUS_TERMINATED
+
+        post_client_webhook(client, client_data)
+
+        [booked_company, created] = companies(db)
+        assert [booked_company, created] == [
+            company_dict(id=booked.id, sales_person_id=rep.id),
+            linked_dict(sales_person_id=test_admin.id, support_person_id=support.id, bdr_person_id=bdr.id),
+        ]
+        assert deals(db) == [
+            {'id': deal.id, 'company_id': booked.id, 'contact_id': booker.id, 'status': Deal.STATUS_OPEN}
+        ]
+        mock_sync.assert_called_once_with(created['id'])
+
+    async def test_signup_with_unknown_sales_person_does_not_link(self, mock_sync, client, db, rep, client_data):
+        """A client whose sales person Hermes doesn't have isn't stored, so the booked company stays unlinked"""
+        booked = CompanyFactory.create_with_db(db, name='Dino Tutors', has_booked_call=True, sales_person_id=rep.id)
+        ContactFactory.create_with_db(db, company_id=booked.id, email='olive@dinotutors.com')
+        client_data['sales_person'] = {'id': 999}
+
+        post_client_webhook(client, client_data)
+
+        assert companies(db) == [company_dict(id=booked.id, sales_person_id=rep.id)]
+        mock_sync.assert_not_called()
+
+    async def test_lost_booking_deal_gives_the_trial_an_open_deal(
+        self, mock_sync, client, db, test_config, test_pipeline, rep, client_data
+    ):
+        """A linked company whose booking deal was lost gets an open deal for the trial, with the owner as its person"""
+        booked = CompanyFactory.create_with_db(db, name='Dino Tutors', has_booked_call=True, sales_person_id=rep.id)
+        booker = ContactFactory.create_with_db(db, company_id=booked.id, email='olive@dinotutors.com')
+        lost = DealFactory.create_with_db(
+            db,
+            company_id=booked.id,
+            admin_id=rep.id,
+            contact_id=booker.id,
+            pipeline_id=test_pipeline.id,
+            stage_id=test_pipeline.dft_entry_stage_id,
+            status=Deal.STATUS_LOST,
+        )
+
+        post_client_webhook(client, client_data)
+
+        assert deals(db) == [
+            {'id': lost.id, 'company_id': booked.id, 'contact_id': booker.id, 'status': Deal.STATUS_LOST},
+            {'id': IsInt(), 'company_id': booked.id, 'contact_id': booker.id, 'status': Deal.STATUS_OPEN},
+        ]
+
+    async def test_known_client_does_not_link_another_company(
+        self, mock_sync, client, db, test_pipeline, rep, support, bdr, client_data
+    ):
+        """Once linked, a client's next webhook finds its company by TC2 client and links no other"""
+        booked = CompanyFactory.create_with_db(db, name='Dino Tutors', has_booked_call=True, sales_person_id=rep.id)
+        ContactFactory.create_with_db(db, company_id=booked.id, email='olive@dinotutors.com')
+        DealFactory.create_with_db(
+            db,
+            company_id=booked.id,
+            admin_id=rep.id,
+            pipeline_id=test_pipeline.id,
+            stage_id=test_pipeline.dft_entry_stage_id,
+        )
+        post_client_webhook(client, client_data)
+        later = CompanyFactory.create_with_db(db, name='Dino Tutors', has_booked_call=True, sales_person_id=rep.id)
+        ContactFactory.create_with_db(db, company_id=later.id, email='olive@dinotutors.com')
+
+        post_client_webhook(client, client_data)
+
+        assert companies(db) == [
+            linked_dict(id=booked.id, sales_person_id=rep.id, support_person_id=support.id, bdr_person_id=bdr.id),
+            company_dict(id=later.id, sales_person_id=rep.id),
+        ]
+
+    async def test_owner_without_email_is_linked_by_name(
+        self, mock_sync, client, db, test_config, rep, support, bdr, client_data
+    ):
+        """A signup with no email for its owner is linked by name, and the owner becomes a contact with no email"""
+        booked = CompanyFactory.create_with_db(db, name='Dino Tutors', has_booked_call=True, sales_person_id=rep.id)
+        client_data['user']['email'] = None
+
+        post_client_webhook(client, client_data)
+
+        assert companies(db) == [
+            linked_dict(id=booked.id, sales_person_id=rep.id, support_person_id=support.id, bdr_person_id=bdr.id)
+        ]
+        assert contacts(db, booked.id) == [owner_dict(email=None)]

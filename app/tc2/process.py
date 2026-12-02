@@ -122,14 +122,6 @@ async def process_tc_client(tc_client: TCClient, db: DBSession, create_deal: boo
     """
     # Get or create company
     company = db.exec(select(Company).where(Company.tc2_cligency_id == tc_client.id)).one_or_none()
-    linked_company = False
-    if not company:
-        company = _find_unlinked_company(tc_client, db)
-        if company:
-            logger.info(f'Linking company {company.id} to TC2 client {tc_client.id}')
-            company.tc2_cligency_id = tc_client.id
-            company.tc2_agency_id = tc_client.meta_agency.id
-            linked_company = True
 
     # Get admin relationships
     sales_person = None
@@ -159,6 +151,13 @@ async def process_tc_client(tc_client: TCClient, db: DBSession, create_deal: boo
         # You may want to handle this differently - perhaps assign to a default admin
         return None
 
+    is_newly_linked = False
+    if not company:
+        company = _find_unlinked_company(tc_client, db)
+        if company:
+            _link_company(company, tc_client, support_person, bdr_person)
+            is_newly_linked = True
+
     # Get extra attributes and map to company fields
     extra_attrs_dict = {}
     if tc_client.extra_attrs:
@@ -187,7 +186,7 @@ async def process_tc_client(tc_client: TCClient, db: DBSession, create_deal: boo
         db.add(company)
         db.commit()
         db.refresh(company)
-        if linked_company:
+        if is_newly_linked:
             primary_contact = await _process_tc_recipients(tc_client, company, db)
     else:
         # Create new company
@@ -238,8 +237,10 @@ async def process_tc_client(tc_client: TCClient, db: DBSession, create_deal: boo
         )
 
         if should_create_deal:
+            # A booking's deal that was lost or won doesn't stand for the trial
+            deal_filters = {'status': Deal.STATUS_OPEN} if is_newly_linked else {}
             try:
-                deal = await get_or_create_deal(company, primary_contact, db)
+                deal = await get_or_create_deal(company, primary_contact, db, **deal_filters)
                 logger.info(f'Deal {deal.id} created/found for company {company.id}')
             except Exception as e:
                 logger.error(f'Failed to create deal for company {company.id}: {e}')
@@ -249,24 +250,51 @@ async def process_tc_client(tc_client: TCClient, db: DBSession, create_deal: boo
 
 def _find_unlinked_company(tc_client: TCClient, db: DBSession) -> Company | None:
     """
-    The company the callbooker made for a TC2 client that booked a call before signing up, so the signup doesn't make
-    a second one. As the callbooker matches a booking to a company, it is found by a contact with the owner's email,
-    then by the company's name ignoring case, the newest first. Only companies with no TC2 client are looked at, and
-    not deleted ones.
+    The company Hermes already has for a TC2 client that booked a call before signing up, so the signup doesn't make
+    a second one. It is the newest company with a live contact that has the owner's email, else the one company that
+    booked a call under the same name, ignoring case; two or more with that name match none. Only live companies with
+    no TC2 client are looked at, and none for a NARC or terminated client, whose company would be purged or closed.
     """
-    unlinked = select(Company).where(Company.tc2_cligency_id.is_(None), Company.is_deleted == False)  # noqa: E712
-    company = None
+    if tc_client.meta_agency.narc or tc_client.meta_agency.status == Company.STATUS_TERMINATED:
+        return None
+    unlinked = select(Company).where(Company.tc2_cligency_id.is_(None), Company.is_deleted.is_(False))
     if tc_client.user.email:
         company = db.exec(
             unlinked.join(Contact, Contact.company_id == Company.id)
-            .where(func.lower(Contact.email) == tc_client.user.email.lower())
+            .where(Contact.is_deleted.is_(False), func.lower(Contact.email) == func.lower(tc_client.user.email))
             .order_by(Company.id.desc())
+            .limit(1)
         ).first()
-    if not company:
-        company = db.exec(
-            unlinked.where(func.lower(Company.name) == tc_client.meta_agency.name.lower()).order_by(Company.id.desc())
-        ).first()
-    return company
+        if company:
+            logger.info(f'Linking company {company.id} to TC2 client {tc_client.id} by the owner email')
+            return company
+    named = db.exec(
+        unlinked.where(
+            Company.has_booked_call.is_(True),
+            func.lower(Company.name) == func.lower(tc_client.meta_agency.name[:255]),
+        ).limit(2)
+    ).all()
+    if len(named) == 1:
+        logger.info(f'Linking company {named[0].id} to TC2 client {tc_client.id} by name')
+        return named[0]
+    return None
+
+
+def _link_company(company: Company, tc_client: TCClient, support_person: Admin | None, bdr_person: Admin | None):
+    """
+    Give a company found by _find_unlinked_company its TC2 client. Its name, country and website become TC2's, as a
+    new company's would be, and it gets TC2's support person and BDR when it has none. It keeps its sales person, who
+    took the call.
+    """
+    company.tc2_cligency_id = tc_client.id
+    company.tc2_agency_id = tc_client.meta_agency.id
+    company.name = tc_client.meta_agency.name[:255]
+    company.country = tc_client.meta_agency.country
+    company.website = tc_client.meta_agency.website or company.website
+    if not company.support_person_id and support_person:
+        company.support_person_id = support_person.id
+    if not company.bdr_person_id and bdr_person:
+        company.bdr_person_id = bdr_person.id
 
 
 async def _process_tc_recipients(tc_client: TCClient, company: Company, db: DBSession) -> Contact | None:
@@ -302,18 +330,24 @@ async def process_tc_recipient(
     contact_phone = user_phone  # Recipients don't have phone, always use user phone
 
     if not contact and contact_email:
-        # The callbooker's contact for the same person, on a company linked to TC2 after a call was booked
+        # The callbooker's contact for the same person, on a company linked to TC2 after a call was booked. It takes
+        # TC2's name and phone, as a new contact would.
         contact = db.exec(
             select(Contact)
             .where(
                 Contact.company_id == company.id,
                 Contact.tc2_sr_id.is_(None),
-                func.lower(Contact.email) == contact_email.lower(),
+                Contact.is_deleted.is_(False),
+                func.lower(Contact.email) == func.lower(contact_email),
             )
             .order_by(Contact.id.desc())
+            .limit(1)
         ).first()
         if contact:
             contact.tc2_sr_id = recipient.id
+            contact.first_name = recipient.first_name[:255] if recipient.first_name else contact.first_name
+            contact.last_name = recipient.last_name[:255] if recipient.last_name else contact.last_name
+            contact.phone = contact_phone[:255] if contact_phone else contact.phone
             db.add(contact)
             db.commit()
             db.refresh(contact)
