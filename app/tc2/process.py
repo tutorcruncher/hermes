@@ -6,11 +6,14 @@ from sqlmodel import select
 
 from app.core.database import DBSession
 from app.main_app.common import get_or_create_deal
-from app.main_app.models import Admin, Company, Contact, Deal
+from app.main_app.models import Admin, Company, Contact, Deal, Meeting
 from app.tc2.api import get_client
 from app.tc2.models import TCClient, TCRecipient
 
 logger = logging.getLogger('hermes.tc2')
+
+# How recently a company must have booked a sales call for a signup to be linked to it by name alone
+LINK_BY_NAME_WITHIN = timedelta(days=90)
 
 COMPANY_SYNCABLE_FIELDS = {
     'pay0_dt',
@@ -155,7 +158,7 @@ async def process_tc_client(tc_client: TCClient, db: DBSession, create_deal: boo
     if not company:
         company = _find_unlinked_company(tc_client, db)
         if company:
-            _link_company(company, tc_client, support_person, bdr_person)
+            _link_company(company, tc_client, support_person, bdr_person, db)
             is_newly_linked = True
 
     # Get extra attributes and map to company fields
@@ -250,10 +253,11 @@ async def process_tc_client(tc_client: TCClient, db: DBSession, create_deal: boo
 
 def _find_unlinked_company(tc_client: TCClient, db: DBSession) -> Company | None:
     """
-    The company Hermes already has for a TC2 client that booked a call before signing up, so the signup doesn't make
-    a second one. It is the newest company with a live contact that has the owner's email, else the one company that
-    booked a call under the same name, ignoring case; two or more with that name match none. Only live companies with
-    no TC2 client are looked at, and none for a NARC or terminated client, whose company would be purged or closed.
+    The company Hermes already has for a new TC2 client, from a call booking or made by sales in Pipedrive, so the
+    signup doesn't make a second one. It is the newest company with a live contact that has the owner's email, else
+    the one company with the same name, ignoring case, that booked a sales call in the last LINK_BY_NAME_WITHIN; two
+    or more with that name match none. Only live companies with no TC2 client are looked at, and none for a NARC or
+    terminated client.
     """
     if tc_client.meta_agency.narc or tc_client.meta_agency.status == Company.STATUS_TERMINATED:
         return None
@@ -268,10 +272,18 @@ def _find_unlinked_company(tc_client: TCClient, db: DBSession) -> Company | None
         if company:
             logger.info(f'Linking company {company.id} to TC2 client {tc_client.id} by the owner email')
             return company
+    recent_sales_call = (
+        select(Meeting.id)
+        .where(
+            Meeting.company_id == Company.id,
+            Meeting.meeting_type == Meeting.TYPE_SALES,
+            Meeting.created > datetime.now(timezone.utc) - LINK_BY_NAME_WITHIN,
+        )
+        .exists()
+    )
     named = db.exec(
         unlinked.where(
-            Company.has_booked_call.is_(True),
-            func.lower(Company.name) == func.lower(tc_client.meta_agency.name[:255]),
+            recent_sales_call, func.lower(Company.name) == func.lower(tc_client.meta_agency.name[:255])
         ).limit(2)
     ).all()
     if len(named) == 1:
@@ -280,21 +292,28 @@ def _find_unlinked_company(tc_client: TCClient, db: DBSession) -> Company | None
     return None
 
 
-def _link_company(company: Company, tc_client: TCClient, support_person: Admin | None, bdr_person: Admin | None):
+def _link_company(
+    company: Company, tc_client: TCClient, support_person: Admin | None, bdr_person: Admin | None, db: DBSession
+) -> None:
     """
-    Give a company found by _find_unlinked_company its TC2 client. Its name, country and website become TC2's, as a
-    new company's would be, and it gets TC2's support person and BDR when it has none. It keeps its sales person, who
-    took the call.
+    Give a company found by _find_unlinked_company its TC2 client. It keeps its name and sales person, which sales
+    own, and gets TC2's country, website, support person and BDR where it has none, as do its open deals, one of which
+    becomes the trial's deal.
     """
     company.tc2_cligency_id = tc_client.id
     company.tc2_agency_id = tc_client.meta_agency.id
-    company.name = tc_client.meta_agency.name[:255]
-    company.country = tc_client.meta_agency.country
-    company.website = tc_client.meta_agency.website or company.website
+    company.country = company.country or tc_client.meta_agency.country
+    company.website = company.website or tc_client.meta_agency.website
     if not company.support_person_id and support_person:
         company.support_person_id = support_person.id
     if not company.bdr_person_id and bdr_person:
         company.bdr_person_id = bdr_person.id
+    open_deals = db.exec(select(Deal).where(Deal.company_id == company.id, Deal.status == Deal.STATUS_OPEN)).all()
+    for deal in open_deals:
+        deal.support_person_id = deal.support_person_id or company.support_person_id
+        deal.bdr_person_id = deal.bdr_person_id or company.bdr_person_id
+        deal.website = deal.website or company.website
+        db.add(deal)
 
 
 async def _process_tc_recipients(tc_client: TCClient, company: Company, db: DBSession) -> Contact | None:
@@ -330,8 +349,8 @@ async def process_tc_recipient(
     contact_phone = user_phone  # Recipients don't have phone, always use user phone
 
     if not contact and contact_email:
-        # The callbooker's contact for the same person, on a company linked to TC2 after a call was booked. It takes
-        # TC2's name and phone, as a new contact would.
+        # The same person's contact on a company just linked to the TC2 client, made by a call booking or by sales. It
+        # takes TC2's name and phone, as a new contact would.
         contact = db.exec(
             select(Contact)
             .where(
