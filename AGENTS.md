@@ -35,7 +35,7 @@ Hermes is a sales integration system that connects three external systems:
 - **Company** = Cligency (TC2) = Organisation (Pipedrive). A TC2 client Hermes hasn't seen is first matched to a live
   company a call booking made (`has_booked_call`) with no TC2 client (`_find_unlinked_company` in `app/tc2/process.py`):
   the company of the newest live contact with the owner's email, else the only one with the same name, ignoring case,
-  that had a sales call in the last 90 days. A NARC or terminated client is never matched. A matched company keeps its
+  that booked a sales call in the last 90 days. A NARC or terminated client is never matched. A matched company keeps its
   name and sales person, takes TC2's created date, and gets TC2's country, website, support person and BDR where it
   has none; only if nothing matches is a new company made. A company that booked a sales call keeps its Pipedrive org
   when TC2 marks it NARC, its open deals closed only when it is marked; any other NARC company is purged

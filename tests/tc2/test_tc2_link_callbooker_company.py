@@ -826,3 +826,46 @@ class TestLinkCallbookerCompany:
             'tc2_admin_id': 25,
             'pd_owner_id': next_rep.pd_owner_id,
         }
+
+
+class TestLinkedCompanySyncsToPipedrive:
+    """A linked company's first sync updates the booking's Pipedrive records rather than making new ones"""
+
+    @patch('app.pipedrive.api.pipedrive_request', new_callable=AsyncMock)
+    async def test_link_updates_the_booking_org_person_and_deal(
+        self, mock_pipedrive, client, db, test_pipeline, rep, support, bdr, client_data
+    ):
+        """
+        After a link the sync GETs and PATCHes the org, person and deal the booking made in Pipedrive, and POSTs no
+        second org, person or deal
+        """
+        mock_pipedrive.side_effect = lambda endpoint, **kwargs: {
+            'data': {'id': int(endpoint.split('/')[-1]), 'status': Deal.STATUS_OPEN}
+        }
+        booked = CompanyFactory.create_with_db(
+            db, name='Dino Tutors', has_booked_call=True, sales_person_id=rep.id, pd_org_id=101
+        )
+        booker = ContactFactory.create_with_db(db, company_id=booked.id, email='olive@dinotutors.com', pd_person_id=201)
+        DealFactory.create_with_db(
+            db,
+            company_id=booked.id,
+            admin_id=rep.id,
+            contact_id=booker.id,
+            pipeline_id=test_pipeline.id,
+            stage_id=test_pipeline.dft_entry_stage_id,
+            pd_deal_id=301,
+        )
+
+        post_client_webhook(client, client_data)
+
+        assert [(c.kwargs['method'], c.args[0]) for c in mock_pipedrive.call_args_list] == [
+            ('GET', 'organizations/101'),
+            ('PATCH', 'organizations/101'),
+            ('GET', 'persons/201'),
+            ('PATCH', 'persons/201'),
+            ('GET', 'deals/301'),
+            ('PATCH', 'deals/301'),
+        ]
+        assert companies(db) == [
+            linked_dict(id=booked.id, sales_person_id=rep.id, support_person_id=support.id, bdr_person_id=bdr.id)
+        ]

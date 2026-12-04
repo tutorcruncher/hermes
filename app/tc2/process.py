@@ -52,7 +52,7 @@ def _open_deals(company: Company, db: DBSession) -> list[Deal]:
     return list(db.exec(select(Deal).where(Deal.company_id == company.id, Deal.status == Deal.STATUS_OPEN)).all())
 
 
-def _close_open_deals_if_narc_or_terminated(company: Company, db: DBSession, was_narc: bool):
+def _close_open_deals_if_narc_or_terminated(company: Company, db: DBSession, was_narc: bool) -> None:
     """
     Close all open deals for a company that is terminated, or that has just been marked NARC. A NARC company that
     booked a sales call keeps its Pipedrive org, so deals sales reopen or add on it afterwards are left open.
