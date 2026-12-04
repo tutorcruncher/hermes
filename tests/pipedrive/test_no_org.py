@@ -369,6 +369,23 @@ class TestDealPersonNotInHermes:
         assert error_logs(caplog) == []
 
     @patch('app.pipedrive.api.get_person', new_callable=AsyncMock)
+    async def test_booked_narc_company_gets_contact(self, mock_get_person, client, db, lead_company, caplog):
+        """A NARC company that booked a sales call keeps its org, so a deal added to it gets its person as contact"""
+        mock_get_person.return_value = pd_person_response()
+        lead_company.narc = True
+        lead_company.has_booked_call = True
+        db.add(lead_company)
+        db.commit()
+
+        r = client.post(client.app.url_path_for('pipedrive-callback'), **pd_webhook(deal_webhook()))
+
+        assert r.status_code == 200
+        contact = get_lead_contact(db)
+        assert (contact.company_id, contact.email) == (lead_company.id, 'lead@example.com')
+        assert get_deal(db).contact_id == contact.id
+        assert error_logs(caplog) == []
+
+    @patch('app.pipedrive.api.get_person', new_callable=AsyncMock)
     async def test_deleted_deal_gets_no_contact(self, mock_get_person, client, db, lead_company):
         """A deal deleted while the person was being fetched is left alone"""
 

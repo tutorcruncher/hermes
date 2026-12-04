@@ -219,6 +219,11 @@ class Company(SQLModel, table=True):
     meetings: List['Meeting'] = Relationship(back_populates='company')
 
     @property
+    def is_purged_as_narc(self) -> bool:
+        """A NARC company is removed from Pipedrive, unless it booked a sales call, which keeps its org and deals"""
+        return self.narc and not self.has_booked_call
+
+    @property
     def pd_org_url(self):
         if self.pd_org_id:
             return f'{settings.pd_base_url}/organization/{self.pd_org_id}/'

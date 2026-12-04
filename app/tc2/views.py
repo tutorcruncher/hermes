@@ -68,7 +68,7 @@ async def tc2_callback(
 
                     if company:
                         # Queue background task to sync to Pipedrive
-                        if company.narc:
+                        if company.is_purged_as_narc:
                             background_tasks.add_task(purge_company_from_pipedrive, company.id)
                         else:
                             background_tasks.add_task(sync_company_to_pipedrive, company.id)

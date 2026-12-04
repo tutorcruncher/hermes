@@ -361,7 +361,7 @@ def _deal_company_needing_contact(db, deal_id: int, pd_person_id: int) -> int | 
         )
         return None
     company = db.get(Company, deal.company_id)
-    if company.is_deleted or company.narc or company.price_plan not in Company.PRICE_PLANS:
+    if company.is_deleted or company.is_purged_as_narc or company.price_plan not in Company.PRICE_PLANS:
         # A later booking that needs a new deal for this company would fail on its price plan
         logger.info(
             f'Not adding Pipedrive person {pd_person_id} to deal {deal_id}: company {company.id} is deleted, '
@@ -438,7 +438,7 @@ def _bring_back_for_booking(db: DBSession, company: Company, contact_id: int) ->
     """
     A sales call was booked, so the customer is live. If the company or the booked contact was marked deleted
     (deleted or merged away in Pipedrive), bring it back so the sync recreates it and the booking is not lost.
-    A NARC company is left as it is: TC2 would delete it from Pipedrive again on its next update.
+    A NARC company is left as it is: staff marked it as not a real company.
     """
     if company.narc:
         return

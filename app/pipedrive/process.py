@@ -197,9 +197,9 @@ class _LinkedObjProcessor(PipedriveObjProcessor):
     object _listed_id picks from the hermes_id is used if it is not linked to another Pipedrive object, and the org
     webhook links the company to the org. A company whose org was merged away or deleted is brought back that way, so
     the surviving org's deals find it. A deleted deal is not brought back, as a deal webhook doesn't link it and its next
-    sync would create a duplicate. A NARC company is never linked, as its next TC2 update would delete the org from
-    Pipedrive. The other merged ids are not marked deleted, as a merged-away object's next sync gets a 404/410 from
-    Pipedrive and marks it deleted.
+    sync would create a duplicate. A NARC company that is purged from Pipedrive (`Company.is_purged_as_narc`) is never
+    linked, as its next TC2 update would delete the org again. The other merged ids are not marked deleted, as a
+    merged-away object's next sync gets a 404/410 from Pipedrive and marks it deleted.
     """
 
     def _listed_id(self, pd_obj: Organisation | PDDeal) -> int:
@@ -227,7 +227,7 @@ class _LinkedObjProcessor(PipedriveObjProcessor):
         if isinstance(hermes_obj, Deal) and hermes_obj.status == Deal.STATUS_DELETED:
             logger.warning(f'Not updating {record}: it is deleted')
             return None
-        if isinstance(hermes_obj, Company) and hermes_obj.narc:
+        if isinstance(hermes_obj, Company) and hermes_obj.is_purged_as_narc:
             logger.warning(f'Not updating {record}: it is NARC')
             return None
         return hermes_obj

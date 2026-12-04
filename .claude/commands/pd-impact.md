@@ -77,7 +77,8 @@ Read the changed files in full, not only the hunks. For each change, write down:
   - TC2-authoritative fields are never read back from Pipedrive (`OrganisationProcessor.custom_field_names`),
     and values Pipedrive joined while merging records are ignored.
   - Merged orgs link to the company that has a TC2 client (`_listed_id`).
-  - Deleted companies are not synced, deleted deals and narc companies are not updated from Pipedrive.
+  - Deleted companies are not synced, deleted deals and NARC companies that are purged (`Company.is_purged_as_narc`:
+    NARC and never booked a sales call) are not updated from Pipedrive.
   - A Pipedrive 404 marks the Hermes row deleted and never recreates it, except for a call booker booking.
   - Deals that never reached Pipedrive are marked deleted when a company is brought back
     (`_delete_unsynced_deals`).
@@ -102,7 +103,7 @@ SELECT CASE WHEN c.tc2_cligency_id IS NULL THEN 'no TC2 client' ELSE 'TC2' END k
        CASE WHEN coalesce(c.paid_invoice_count, 0) > 0 THEN 'paying' ELSE 'non-paying' END pay,
        count(*) total, count(*) FILTER (WHERE d.<field> IS DISTINCT FROM c.<field>) would_change
 FROM deal d JOIN company c ON c.id = d.company_id
-WHERE d.status = 'open' AND d.pd_deal_id IS NOT NULL AND NOT c.is_deleted AND NOT c.narc
+WHERE d.status = 'open' AND d.pd_deal_id IS NOT NULL AND NOT c.is_deleted AND NOT (c.narc AND NOT c.has_booked_call)
 GROUP BY 1, 2;
 
 -- Model defaults and junk in the source column
