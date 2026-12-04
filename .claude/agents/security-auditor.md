@@ -312,7 +312,7 @@ grep -rnE "logfire\.(span|info|warn|error)\(" app --include='*.py'
 - **`purge_company_from_pipedrive`** deletes the Pipedrive organisation when TC2 marks a client NARC.
   It is reachable only from the signed TC2 webhook — keep it that way. **FAIL** any path from the
   Pipedrive callback or the callbooker to `api.delete_*`, and any new `api.delete_*` call that is not
-  guarded by the state that justifies it (`company.narc`).
+  guarded by the state that justifies it (`company.is_purged_as_narc`: NARC and never booked a call).
 - **Soft deletes only.** `mark_deleted_from_pipedrive` flags rows and clears the Pipedrive id. A new
   `db.delete(...)` on `Company` / `Contact` / `Deal` (outside `_delete_meeting_on_calendar_failure`'s
   compensating delete) is HIGH — audit trail and re-sync safety depend on the row surviving.

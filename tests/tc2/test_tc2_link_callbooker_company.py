@@ -7,12 +7,14 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, call, patch
 
 import pytest
-from dirty_equals import IsInt, IsStr
+from dirty_equals import IsInt, IsPartialDict, IsStr
 from fastapi.testclient import TestClient
 from sqlmodel import select
 
+from app.core.config import settings
 from app.core.database import DBSession
 from app.main_app.models import Admin, Company, Contact, Deal, Meeting, Pipeline
+from app.pipedrive.field_mappings import COMPANY_PD_FIELD_MAP, DEAL_PD_FIELD_MAP
 from tests.factories import AdminFactory, CompanyFactory, ContactFactory, DealFactory, MeetingFactory
 from tests.helpers import tc2_webhook
 
@@ -552,20 +554,20 @@ class TestLinkCallbookerCompany:
         A deleted contact with the owner's email doesn't make its company theirs, and isn't made the owner's contact
         on the company linked by name
         """
-        merged_away = CompanyFactory.create_with_db(
-            db, name='Olive Tutoring', has_booked_call=True, sales_person_id=rep.id
-        )
-        ContactFactory.create_with_db(db, company_id=merged_away.id, email='olive@dinotutors.com', is_deleted=True)
         booked = booked_company(db, rep)
         deleted_contact = ContactFactory.create_with_db(
             db, company_id=booked.id, first_name='Old', last_name='Olive', email='olive@dinotutors.com', is_deleted=True
         )
+        merged_away = CompanyFactory.create_with_db(
+            db, name='Olive Tutoring', has_booked_call=True, sales_person_id=rep.id
+        )
+        ContactFactory.create_with_db(db, company_id=merged_away.id, email='olive@dinotutors.com', is_deleted=True)
 
         post_client_webhook(client, client_data)
 
         assert companies(db) == [
-            company_dict(id=merged_away.id, name='Olive Tutoring', sales_person_id=rep.id),
             linked_dict(id=booked.id, sales_person_id=rep.id, support_person_id=support.id, bdr_person_id=bdr.id),
+            company_dict(id=merged_away.id, name='Olive Tutoring', sales_person_id=rep.id),
         ]
         assert contacts(db, booked.id) == [
             contact_dict(email='sue@dinotutors.com'),
@@ -866,6 +868,22 @@ class TestLinkedCompanySyncsToPipedrive:
             ('GET', 'deals/301'),
             ('PATCH', 'deals/301'),
         ]
+        patches = {c.args[0]: c.kwargs['data'] for c in mock_pipedrive.call_args_list if c.kwargs['method'] == 'PATCH'}
+        cligency_url = f'{settings.tc2_base_url}/clients/123/'
+        assert patches['organizations/101'] == IsPartialDict(
+            owner_id=rep.pd_owner_id,
+            custom_fields=IsPartialDict({COMPANY_PD_FIELD_MAP['tc2_cligency_url']: cligency_url}),
+        )
+        assert patches['deals/301'] == IsPartialDict(
+            custom_fields=IsPartialDict(
+                {
+                    DEAL_PD_FIELD_MAP['tc2_cligency_url']: cligency_url,
+                    DEAL_PD_FIELD_MAP['support_person_id']: support.id,
+                    DEAL_PD_FIELD_MAP['bdr_person_id']: bdr.id,
+                    DEAL_PD_FIELD_MAP['website']: 'https://dinotutors.com',
+                }
+            )
+        )
         assert companies(db) == [
             linked_dict(id=booked.id, sales_person_id=rep.id, support_person_id=support.id, bdr_person_id=bdr.id)
         ]

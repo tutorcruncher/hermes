@@ -57,7 +57,7 @@ def _close_open_deals_if_narc_or_terminated(company: Company, db: DBSession, was
     Close all open deals for a company that is terminated, or that has just been marked NARC. A NARC company that
     booked a sales call keeps its Pipedrive org, so deals sales reopen or add on it afterwards are left open.
     """
-    if (company.narc and not was_narc) or company.tc2_status == 'terminated':
+    if (company.narc and not was_narc) or company.tc2_status == Company.STATUS_TERMINATED:
         open_deals = _open_deals(company, db)
         for deal in open_deals:
             deal.status = Deal.STATUS_LOST
@@ -353,6 +353,7 @@ async def process_tc_recipient(
     Returns:
         Created or updated Contact
     """
+    # a contact already linked to the TC2 student is returned as it is
     contact = db.exec(select(Contact).where(Contact.tc2_sr_id == recipient.id)).one_or_none()
 
     # Use recipient email/phone if available, otherwise fallback to user email/phone
@@ -396,7 +397,5 @@ async def process_tc_recipient(
         db.add(contact)
         db.commit()
         db.refresh(contact)
-
-    # a contact already linked to the TC2 student is returned as it is
 
     return contact
