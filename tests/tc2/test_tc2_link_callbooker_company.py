@@ -839,7 +839,8 @@ class TestLinkedCompanySyncsToPipedrive:
     ):
         """
         After a link the sync GETs and PATCHes the org, person and deal the booking made in Pipedrive, and POSTs no
-        second org, person or deal
+        second org, person or deal: the org keeps the booking rep as owner, the org and deal get the TC2 client's URL,
+        and the deal gets TC2's support person, BDR and website
         """
         mock_pipedrive.side_effect = lambda endpoint, **kwargs: {
             'data': {'id': int(endpoint.split('/')[-1]), 'status': Deal.STATUS_OPEN}

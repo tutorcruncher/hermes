@@ -78,7 +78,7 @@ Read the changed files in full, not only the hunks. For each change, write down:
     and values Pipedrive joined while merging records are ignored.
   - Merged orgs link to the company that has a TC2 client (`_listed_id`).
   - Deleted companies are not synced, deleted deals and NARC companies that are purged (`Company.is_purged_as_narc`:
-    NARC and never booked a call) are not updated from Pipedrive.
+    NARC and never booked a sales call) are not updated from Pipedrive.
   - A Pipedrive 404 marks the Hermes row deleted and never recreates it, except for a call booker booking.
   - Deals that never reached Pipedrive are marked deleted when a company is brought back
     (`_delete_unsynced_deals`).
