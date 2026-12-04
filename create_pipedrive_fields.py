@@ -45,6 +45,7 @@ ORGANIZATION_FIELDS = [
 
 PERSON_FIELDS = [
     {'name': 'hermes_id', 'field_type': 'double'},
+    {'name': 'tc2_admin_active', 'field_type': 'enum', 'options': [{'label': 'Yes'}, {'label': 'No'}]},
 ]
 
 DEAL_FIELDS = [

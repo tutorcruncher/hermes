@@ -7,7 +7,7 @@ from app.core.database import DBSession
 from app.main_app.common import get_or_create_deal
 from app.main_app.models import Admin, Company, Contact, Deal
 from app.tc2.api import get_client
-from app.tc2.models import TCClient, TCRecipient
+from app.tc2.models import TCAdmin, TCClient, TCRecipient
 
 logger = logging.getLogger('hermes.tc2')
 
@@ -178,6 +178,8 @@ async def process_tc_client(tc_client: TCClient, db: DBSession, create_deal: boo
         db.add(company)
         db.commit()
         db.refresh(company)
+        if tc_client.meta_agency.admins is not None:
+            sync_tc2_admins(company, tc_client.meta_agency.admins, db)
     else:
         # Create new company
         company = Company(
@@ -213,11 +215,13 @@ async def process_tc_client(tc_client: TCClient, db: DBSession, create_deal: boo
         db.add(company)
         db.commit()
         db.refresh(company)
-        # should be done only once during company creation
-        for i, recipient in enumerate(tc_client.paid_recipients):
-            contact = await process_tc_recipient(recipient, company, db, tc_client.user.email, tc_client.user.phone)
-            if i == 0:
-                primary_contact = contact
+        if tc_client.meta_agency.admins is not None:
+            primary_contact = sync_tc2_admins(company, tc_client.meta_agency.admins, db)
+        else:
+            for i, recipient in enumerate(tc_client.paid_recipients):
+                contact = await process_tc_recipient(recipient, company, db, tc_client.user.email, tc_client.user.phone)
+                if i == 0:
+                    primary_contact = contact
 
     # Create deal if requested and conditions are met
     if create_deal and not company.narc:
@@ -237,6 +241,58 @@ async def process_tc_client(tc_client: TCClient, db: DBSession, create_deal: boo
                 logger.error(f'Failed to create deal for company {company.id}: {e}')
 
     return company
+
+
+def sync_tc2_admins(company: Company, admins: list[TCAdmin], db: DBSession) -> Contact | None:
+    """
+    Make the company's contacts match the admins TC2 lists for it, and return the first admin's contact (TC2 lists
+    owners first) for a new deal.
+
+    An admin's contact is found by their TC2 admin id, then by email, and a contact is created for an admin with
+    neither. Sales own a contact's details once it exists, so a found contact only gets its TC2 admin id and
+    tc2_admin_active. A contact TC2 manages (one with a TC2 id or a tc2_admin_active) that isn't listed gets
+    tc2_admin_active False, which is how Pipedrive shows they're no longer an admin. Contacts the callbooker or
+    Pipedrive made are left alone until an admin's email matches one.
+    """
+    contacts = db.exec(
+        select(Contact).where(Contact.company_id == company.id).order_by(Contact.is_deleted, Contact.id)
+    ).all()
+    by_admin_id = {c.tc2_admin_id: c for c in contacts if c.tc2_admin_id}
+    by_email = {}
+    for contact in contacts:
+        if contact.email:
+            by_email.setdefault(contact.email.lower(), contact)
+
+    listed_contact_ids = set()
+    first_contact = None
+    for admin in admins:
+        contact = by_admin_id.get(admin.id) or by_email.get(admin.email.lower())
+        if contact:
+            contact.tc2_admin_id = admin.id
+            listed_contact_ids.add(contact.id)
+        else:
+            contact = Contact(
+                company_id=company.id,
+                tc2_admin_id=admin.id,
+                first_name=admin.first_name[:255] if admin.first_name else None,
+                last_name=admin.last_name[:255],
+                email=admin.email[:255],
+                phone=admin.phone[:255] if admin.phone else None,
+                country=company.country,
+            )
+        contact.tc2_admin_active = True
+        db.add(contact)
+        if first_contact is None:
+            first_contact = contact
+
+    for contact in contacts:
+        managed_by_tc2 = contact.tc2_admin_id or contact.tc2_sr_id or contact.tc2_admin_active is not None
+        if contact.id not in listed_contact_ids and managed_by_tc2:
+            contact.tc2_admin_active = False
+            db.add(contact)
+    db.commit()
+    logger.info(f'Synced {len(admins)} TC2 admins to the contacts of company {company.id}')
+    return first_contact
 
 
 async def process_tc_recipient(
