@@ -52,12 +52,11 @@ def _open_deals(company: Company, db: DBSession) -> list[Deal]:
     return list(db.exec(select(Deal).where(Deal.company_id == company.id, Deal.status == Deal.STATUS_OPEN)).all())
 
 
-def _close_open_deals_if_narc_or_terminated(company: Company, db: DBSession, was_narc: bool) -> None:
+def _close_open_deals_if_narc_or_terminated(company: Company, db: DBSession) -> None:
     """
-    Close all open deals for a company that is terminated, or that has just been marked NARC. A NARC company that
-    booked a sales call keeps its Pipedrive org, so deals sales reopen or add on it afterwards are left open.
+    Close all open deals for a company if it's marked as NARC or terminated.
     """
-    if (company.narc and not was_narc) or company.tc2_status == Company.STATUS_TERMINATED:
+    if company.narc or company.tc2_status == Company.STATUS_TERMINATED:
         open_deals = _open_deals(company, db)
         for deal in open_deals:
             deal.status = Deal.STATUS_LOST
@@ -176,12 +175,11 @@ async def process_tc_client(tc_client: TCClient, db: DBSession, create_deal: boo
     if company:
         old_questionnaire = company.signup_questionnaire
         old_tc2_status = company.tc2_status
-        was_narc = company.narc
         _update_syncable_fields(company, tc_client)
         # Copied before the deals are closed, so a terminated company's lost deals say terminated too
         if company.tc2_status != old_tc2_status:
             _copy_tc2_status_to_open_deals(company, db)
-        _close_open_deals_if_narc_or_terminated(company, db, was_narc)
+        _close_open_deals_if_narc_or_terminated(company, db)
         if company.signup_questionnaire and company.signup_questionnaire != old_questionnaire:
             _copy_questionnaire_to_open_deals(company, db)
 

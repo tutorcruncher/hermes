@@ -1991,25 +1991,6 @@ class TestPipedriveWebhookPipedriveLink:
         db.refresh(company)
         assert (company.name, company.pd_org_id, company.is_deleted) == ('Narc Tuition', None, is_deleted)
 
-    async def test_org_links_booked_narc_company(self, client, db, test_admin):
-        """Test that a NARC company that booked a sales call, which keeps its org, is linked to the org like any other"""
-        company = db.create(
-            Company(
-                name='Narc Tuition', sales_person_id=test_admin.id, price_plan='payg', narc=True, has_booked_call=True
-            )
-        )
-
-        r = client.post(
-            client.app.url_path_for('pipedrive-callback'),
-            **pd_webhook(self._org_webhook('Narc Tuition Ltd', str(company.id))),
-        )
-
-        assert r.status_code == 200
-        assert r.json() == {'status': 'ok'}
-
-        db.refresh(company)
-        assert (company.name, company.pd_org_id, company.is_deleted) == ('Narc Tuition Ltd', 100, False)
-
     async def test_org_links_unlinked_company_by_hermes_id(self, client, db, test_admin):
         """Test that with no company linked to the org, its hermes_id company with no pd_org_id is linked to it"""
         company = db.create(Company(name='Believe Tuition', sales_person_id=test_admin.id, price_plan='payg'))

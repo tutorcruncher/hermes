@@ -5,7 +5,7 @@ Tests for Pipedrive sync tasks.
 import asyncio
 import logging
 from datetime import datetime
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 import httpx
 import pytest
@@ -20,6 +20,7 @@ from app.pipedrive.tasks import (
     _deal_to_pd_data,
     _meeting_to_activity_data,
     partial_sync_deal_from_company,
+    purge_company_from_pipedrive,
     sync_company_to_pipedrive,
     sync_deal,
     sync_meeting_to_pipedrive,
@@ -281,6 +282,89 @@ class TestSyncCompanyToPipedrive:
         assert test_company.pd_org_id is None
         assert test_contact.is_deleted is True
         assert test_contact.pd_person_id is None
+
+
+class TestPurgeCompanyFromPipedrive:
+    """Test purging a NARC company from Pipedrive"""
+
+    def link_to_pipedrive(self, db, company, contact, deal):
+        company.pd_org_id = 101
+        contact.pd_person_id = 201
+        deal.pd_deal_id = 301
+        db.add_all([company, contact, deal])
+        db.commit()
+
+    def assert_deleted_in_hermes(self, db, company, contact, deal):
+        for obj in (company, contact, deal):
+            db.refresh(obj)
+        assert (company.is_deleted, company.pd_org_id) == (True, None)
+        assert (contact.is_deleted, contact.pd_person_id) == (True, None)
+        assert (deal.status, deal.pd_deal_id) == (Deal.STATUS_DELETED, None)
+
+    @patch('app.pipedrive.api.pipedrive_request', new_callable=AsyncMock)
+    async def test_purge_deletes_deals_persons_then_org(self, mock_request, db, test_company, test_contact, test_deal):
+        """
+        The company's deals and persons are deleted from Pipedrive before its org, then marked deleted in Hermes, so a
+        second purge has nothing left to delete
+        """
+        self.link_to_pipedrive(db, test_company, test_contact, test_deal)
+
+        await purge_company_from_pipedrive(test_company.id)
+
+        assert mock_request.call_args_list == [
+            call('deals/301', method='DELETE'),
+            call('persons/201', method='DELETE'),
+            call('organizations/101', method='DELETE'),
+        ]
+        self.assert_deleted_in_hermes(db, test_company, test_contact, test_deal)
+
+        mock_request.reset_mock()
+        await purge_company_from_pipedrive(test_company.id)
+        mock_request.assert_not_called()
+
+    @patch('app.pipedrive.api.pipedrive_request', new_callable=AsyncMock)
+    async def test_purge_marks_objects_already_gone_deleted(
+        self, mock_request, db, test_company, test_contact, test_deal
+    ):
+        """Objects Pipedrive no longer has, deleted by sales or with the org, are marked deleted in Hermes too"""
+        self.link_to_pipedrive(db, test_company, test_contact, test_deal)
+        mock_request.side_effect = [
+            pipedrive_http_error(404, 'deals/301', method='DELETE'),
+            pipedrive_http_error(404, 'persons/201', method='DELETE'),
+            pipedrive_http_error(410, 'organizations/101', method='DELETE'),
+        ]
+
+        await purge_company_from_pipedrive(test_company.id)
+
+        assert mock_request.call_count == 3
+        self.assert_deleted_in_hermes(db, test_company, test_contact, test_deal)
+
+    @patch('app.pipedrive.api.pipedrive_request', new_callable=AsyncMock)
+    async def test_purge_keeps_an_object_it_failed_to_delete(
+        self, mock_request, db, test_company, test_contact, test_deal, caplog
+    ):
+        """A delete that fails for another reason is logged and the object kept, and the rest are still deleted"""
+        self.link_to_pipedrive(db, test_company, test_contact, test_deal)
+        mock_request.side_effect = [{}, pipedrive_http_error(500, 'persons/201', method='DELETE'), {}]
+
+        with caplog.at_level(logging.ERROR, logger='hermes.pipedrive'):
+            await purge_company_from_pipedrive(test_company.id)
+
+        for obj in (test_company, test_contact, test_deal):
+            db.refresh(obj)
+        assert (test_contact.is_deleted, test_contact.pd_person_id) == (False, 201)
+        assert (test_deal.status, test_deal.pd_deal_id) == (Deal.STATUS_DELETED, None)
+        assert (test_company.is_deleted, test_company.pd_org_id) == (True, None)
+        assert [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR] == [
+            "Error deleting pd_person_id 201 of Contact %s: Client error '500' for url "
+            "'https://example.pipedrive.com/api/v2/persons/201'" % test_contact.id
+        ]
+
+    @patch('app.pipedrive.api.pipedrive_request', new_callable=AsyncMock)
+    async def test_purge_of_missing_company_does_nothing(self, mock_request, db):
+        await purge_company_from_pipedrive(999999)
+
+        mock_request.assert_not_called()
 
 
 class TestSyncOrganization:

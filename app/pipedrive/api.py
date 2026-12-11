@@ -171,6 +171,11 @@ async def get_person(person_id: int) -> dict:
     return await pipedrive_request(f'persons/{person_id}', method='GET')
 
 
+async def delete_person(person_id: int) -> dict:
+    """Delete person from Pipedrive"""
+    return await pipedrive_request(f'persons/{person_id}', method='DELETE')
+
+
 async def create_deal(deal_data: dict) -> dict:
     """Create deal in Pipedrive using v2 API"""
     return await pipedrive_request('deals', method='POST', data=deal_data)
@@ -184,6 +189,11 @@ async def update_deal(deal_id: int, changed_fields: dict) -> dict:
 async def get_deal(deal_id: int) -> dict:
     """Get deal from Pipedrive"""
     return await pipedrive_request(f'deals/{deal_id}', method='GET')
+
+
+async def delete_deal(deal_id: int) -> dict:
+    """Delete deal from Pipedrive"""
+    return await pipedrive_request(f'deals/{deal_id}', method='DELETE')
 
 
 async def create_activity(activity_data: dict) -> dict:

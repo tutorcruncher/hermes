@@ -4,7 +4,7 @@ client. Its signup webhook links that company rather than making a second one.
 """
 
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, call, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from dirty_equals import IsInt, IsPartialDict, IsStr
@@ -604,24 +604,16 @@ class TestLinkCallbookerCompany:
         mock_sync.assert_not_called()
 
     @patch('app.tc2.views.purge_company_from_pipedrive', new_callable=AsyncMock)
-    async def test_linked_company_later_marked_narc_keeps_its_org(
+    async def test_linked_company_later_marked_narc_is_purged(
         self, mock_purge, mock_sync, client, db, test_pipeline, rep, support, bdr, client_data
     ):
         """
-        A linked company that booked a sales call, marked NARC after it signed up, isn't purged from Pipedrive: its
-        open deals are closed when it is marked, it is synced as usual, and a deal sales add afterwards stays open
+        A linked company marked NARC after it signed up is purged from Pipedrive like any NARC company, though it
+        booked a sales call, and its open deals are closed
         """
         booked, booker, deal = booked_company_with_deal(db, rep, test_pipeline)
         post_client_webhook(client, client_data)
         client_data['meta_agency']['narc'] = True
-        post_client_webhook(client, client_data)
-        later_deal = DealFactory.create_with_db(
-            db,
-            company_id=booked.id,
-            admin_id=rep.id,
-            pipeline_id=test_pipeline.id,
-            stage_id=test_pipeline.dft_entry_stage_id,
-        )
 
         post_client_webhook(client, client_data)
 
@@ -636,10 +628,9 @@ class TestLinkCallbookerCompany:
                 bdr_person_id=bdr.id,
                 website='https://dinotutors.com',
             ),
-            deal_dict(id=later_deal.id, company_id=booked.id, contact_id=None),
         ]
-        assert mock_sync.call_args_list == [call(booked.id), call(booked.id), call(booked.id)]
-        mock_purge.assert_not_called()
+        mock_sync.assert_called_once_with(booked.id)
+        mock_purge.assert_called_once_with(booked.id)
 
     async def test_terminated_signup_is_not_linked(
         self, mock_sync, client, db, test_admin, test_pipeline, rep, support, bdr, client_data
