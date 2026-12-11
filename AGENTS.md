@@ -32,7 +32,14 @@ Hermes is a sales integration system that connects three external systems:
 - Google Calendar API (meeting scheduling)
 
 **Glossary:**
-- **Company** = Cligency (TC2) = Organisation (Pipedrive)
+- **Company** = Cligency (TC2) = Organisation (Pipedrive). A TC2 client Hermes hasn't seen is first matched to a live
+  company a call booking made (`has_booked_call`) with no TC2 client (`_find_unlinked_company` in `app/tc2/process.py`):
+  the company of the newest live contact with the owner's email, else the only one with the same name, ignoring case,
+  that booked a sales call in the last 90 days. A NARC or terminated client is never matched. A matched company keeps its
+  name and sales person, takes TC2's created date, and gets TC2's country, website, support person and BDR where it
+  has none; only if nothing matches is a new company made. A company TC2 marks NARC is purged from Pipedrive
+  (`purge_company_from_pipedrive` deletes its org, which takes its deals; its persons stay in Pipedrive) whether or not
+  it booked a call.
 - **Contact** = SR (TC2) = Person (Pipedrive)
 - **Deal** = Deal (Pipedrive only)
 - **Meeting** = Activity (Pipedrive)
