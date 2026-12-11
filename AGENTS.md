@@ -38,7 +38,8 @@ Hermes is a sales integration system that connects three external systems:
   that booked a sales call in the last 90 days. A NARC or terminated client is never matched. A matched company keeps its
   name and sales person, takes TC2's created date, and gets TC2's country, website, support person and BDR where it
   has none; only if nothing matches is a new company made. A company TC2 marks NARC is purged from Pipedrive
-  (`purge_company_from_pipedrive` deletes its org, which takes its deals) whether or not it booked a call.
+  (`purge_company_from_pipedrive` deletes its org, which takes its deals; its persons stay in Pipedrive) whether or not
+  it booked a call.
 - **Contact** = SR (TC2) = Person (Pipedrive)
 - **Deal** = Deal (Pipedrive only)
 - **Meeting** = Activity (Pipedrive)
