@@ -309,8 +309,8 @@ grep -rnE "logfire\.(span|info|warn|error)\(" app --include='*.py'
 
 ### 9. Destructive, bulk & operational paths
 
-- **`purge_company_from_pipedrive`** deletes the company's deals, persons and organisation from Pipedrive when TC2
-  marks a client NARC. It is reachable only from the signed TC2 webhook — keep it that way. **FAIL** any path from the
+- **`purge_company_from_pipedrive`** deletes the Pipedrive organisation when TC2 marks a client NARC.
+  It is reachable only from the signed TC2 webhook — keep it that way. **FAIL** any path from the
   Pipedrive callback or the callbooker to `api.delete_*`, and any new `api.delete_*` call that is not
   guarded by the state that justifies it (`company.narc`).
 - **Soft deletes only.** `mark_deleted_from_pipedrive` flags rows and clears the Pipedrive id. A new

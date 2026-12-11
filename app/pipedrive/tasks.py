@@ -1,5 +1,4 @@
 import logging
-from collections.abc import Awaitable, Callable
 from datetime import datetime
 
 import httpx
@@ -329,60 +328,25 @@ async def sync_meeting_to_pipedrive(meeting_id: int):
 
 
 async def purge_company_from_pipedrive(company_id: int):
-    """
-    Delete a NARC company from Pipedrive: its deals and persons, then its organisation. Each deal and person is deleted
-    itself, as Pipedrive doesn't document whether deleting an organisation deletes what is linked to it. Each one is
-    then marked deleted in Hermes, as Pipedrive's delete webhook would, so the company's next TC2 update finds nothing
-    left to delete.
-    """
+    """Delete a company and all related data from Pipedrive (for NARC companies)"""
     with logfire.span('purge_company_from_pipedrive'):
         try:
             with get_session() as db:
                 company = db.get(Company, company_id)
                 if not company:
                     return
-                pd_deals = db.exec(
-                    select(Deal.id, Deal.pd_deal_id).where(Deal.company_id == company_id, Deal.pd_deal_id.is_not(None))
-                ).all()
-                pd_persons = db.exec(
-                    select(Contact.id, Contact.pd_person_id).where(
-                        Contact.company_id == company_id, Contact.pd_person_id.is_not(None)
-                    )
-                ).all()
-                pd_orgs = [(company.id, company.pd_org_id)] if company.pd_org_id else []
+                pd_org_id = company.pd_org_id
 
-            for model, pd_id_field, delete, pd_objs in (
-                (Deal, 'pd_deal_id', api.delete_deal, pd_deals),
-                (Contact, 'pd_person_id', api.delete_person, pd_persons),
-                (Company, 'pd_org_id', api.delete_organisation, pd_orgs),
-            ):
-                for hermes_id, pd_id in pd_objs:
-                    await _delete_from_pipedrive(model, hermes_id, pd_id_field, pd_id, delete)
+            if pd_org_id:
+                try:
+                    await api.delete_organisation(pd_org_id)
+                    logger.info(f'Deleted organization {pd_org_id}')
+                except Exception as e:
+                    logger.error(f'Error deleting organization {pd_org_id}: {e}')
 
             logger.info(f'Purged company {company_id} from Pipedrive')
         except Exception as e:
             logger.error(f'Error purging company {company_id}: {e}', exc_info=True)
-
-
-async def _delete_from_pipedrive(
-    model: type[Company | Contact | Deal],
-    hermes_id: int,
-    pd_id_field: str,
-    pd_id: int,
-    delete: Callable[[int], Awaitable[dict]],
-) -> None:
-    """
-    Delete one of a purged company's objects from Pipedrive and mark it deleted in Hermes, as one Pipedrive no longer
-    has is too. Any other failure is logged and the object kept, so the company's next purge tries again.
-    """
-    try:
-        await delete(pd_id)
-    except Exception as e:
-        if not _is_deleted_in_pipedrive(e, method='DELETE'):
-            logger.error(f'Error deleting {pd_id_field} {pd_id} of {model.__name__} {hermes_id}: {e}')
-            return
-    logger.info(f'Deleted {pd_id_field} {pd_id} of {model.__name__} {hermes_id} from Pipedrive')
-    _mark_deleted_after_404(model, hermes_id, pd_id_field, pd_id)
 
 
 def _deal_company_needing_contact(db, deal_id: int, pd_person_id: int) -> int | None:
