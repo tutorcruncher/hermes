@@ -272,6 +272,17 @@ class OrganisationProcessor(_LinkedObjProcessor):
             kwargs['support_person_id'] = self.hermes_admin_ids[pd_obj.support_person_id]
         return Company(**kwargs)
 
+    async def delete_obj(self, pd_obj: Organisation):
+        """A NARC company is only unlinked, as its purge deleted the org, so it gets a new one if the label comes off"""
+        company = self._linked_obj(pd_obj)
+        if company and company.narc:
+            company.pd_org_id = None
+            self.db.add(company)
+            self.db.commit()
+            logger.info(f'Unlinked deleted organization {pd_obj.id} from NARC company {company.id}')
+            return None
+        return await super().delete_obj(pd_obj)
+
     def _listed_id(self, pd_obj: Organisation) -> int:
         """
         The first company the hermes_id lists that has a TC2 client, else the first id. TC2 updates only reach the
