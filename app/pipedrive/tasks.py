@@ -6,6 +6,7 @@ import logfire
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
+from app.core import redis as core_redis
 from app.core.database import DBSession, get_session
 from app.core.locks import RedisLockRegistry
 from app.main_app.models import Company, Contact, Deal, Meeting
@@ -17,7 +18,12 @@ from app.pipedrive.field_mappings import (
     DEAL_PD_FIELD_MAP,
 )
 from app.pipedrive.models import Person
-from app.pipedrive.process import find_or_create_pd_contact, mark_deleted_from_pipedrive
+from app.pipedrive.process import (
+    PURGED_ORG_SECONDS,
+    find_or_create_pd_contact,
+    mark_deleted_from_pipedrive,
+    purged_org_key,
+)
 
 logger = logging.getLogger('hermes.pipedrive')
 
@@ -276,11 +282,15 @@ async def sync_deal(deal_id: int, only_syncable_deal_fields: bool = False):
                 and 'status' in changed_fields
             ):
                 logger.info(f'Skipping update for deal {deal_id} because PipeDrive status {pd_status} is not open')
-                with get_session() as db:
-                    deal = db.get(Deal, deal_id)
-                    deal.status = pd_status
-                    db.add(deal)
-                    db.commit()
+                if pd_status == Deal.STATUS_DELETED:
+                    _mark_deleted_after_404(Deal, deal_id, 'pd_deal_id', pd_deal_id)
+                else:
+                    with get_session() as db:
+                        deal = db.get(Deal, deal_id)
+                        if deal.status == Deal.STATUS_OPEN:
+                            deal.status = pd_status
+                            db.add(deal)
+                            db.commit()
                 return
 
             if changed_fields:
@@ -339,10 +349,11 @@ async def sync_meeting_to_pipedrive(meeting_id: int):
 async def purge_company_from_pipedrive(company_id: int):
     """
     Delete a NARC company's org from Pipedrive and unlink it, keeping the company live in Hermes, so it gets a new org
-    if TC2 takes the label off. Pipedrive's delete webhook for the org also only unlinks a NARC company. An org
-    Pipedrive no longer has was merged or deleted there, so the company is marked deleted, as a sync would. An org
-    Pipedrive refuses to delete stays linked, so the next NARC update tries again. Holds the company's sync lock, so a
-    sync can't use the org while it's being deleted.
+    if TC2 takes the label off. The org is marked in Redis first, so Pipedrive's delete webhook for it also only
+    unlinks the company, where a delete by sales or a merge marks the company deleted. An org Pipedrive no longer has
+    was merged or deleted there, so the company is marked deleted too, as a sync would. An org Pipedrive refuses to
+    delete stays linked, so the next NARC update tries again. Holds the company's sync lock, so a sync can't use the
+    org while it's being deleted.
     """
     async with _company_sync_locks.acquire(company_id):
         await _purge_company(company_id)
@@ -359,6 +370,7 @@ async def _purge_company(company_id: int):
                 pd_org_id = company.pd_org_id
 
             if pd_org_id:
+                await core_redis.redis_client.set(purged_org_key(pd_org_id), company_id, ex=PURGED_ORG_SECONDS)
                 try:
                     await api.delete_organisation(pd_org_id)
                 except Exception as e:

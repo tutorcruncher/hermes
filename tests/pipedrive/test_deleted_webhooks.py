@@ -671,8 +671,8 @@ class TestNarcCompanyPurgeAndReturn:
         self, mock_delete_org, client, db, test_admin, sample_tc_webhook_data
     ):
         """
-        Pipedrive's delete webhook for the purged org, however soon it arrives, finds no company linked to it, so none
-        is marked deleted
+        Pipedrive's delete webhook for the purged org, however soon it arrives, only unlinks the NARC company, so it
+        isn't marked deleted
         """
         company = db.create(
             Company(
@@ -704,6 +704,75 @@ class TestNarcCompanyPurgeAndReturn:
         mock_delete_org.assert_called_once_with(998)
         db.refresh(company)
         assert (company.pd_org_id, company.is_deleted) == (None, False)
+
+    @patch('app.pipedrive.tasks.api.delete_organisation', new_callable=AsyncMock)
+    async def test_delete_webhook_during_purge_leaves_company_unlabelled_meanwhile(
+        self, mock_delete_org, client, db, test_admin, sample_tc_webhook_data
+    ):
+        """
+        The delete webhook for the org the purge is deleting only unlinks the company, even if TC2 has taken the label
+        off by the time it arrives, so the company gets a new org
+        """
+        company = db.create(
+            Company(
+                name='Test Company',
+                sales_person_id=test_admin.id,
+                tc2_cligency_id=1112,
+                tc2_agency_id=2112,
+                pd_org_id=990,
+            )
+        )
+        pd_data = {
+            'meta': {'entity': 'organization', 'action': 'deleted'},
+            'data': None,
+            'previous': {'id': 990, COMPANY_PD_FIELD_MAP['hermes_id']: company.id, 'name': company.name},
+        }
+
+        async def label_off_then_delete_webhook_arrives(pd_org_id):
+            db.expire_all()
+            unlabelled = db.get(Company, company.id)
+            unlabelled.narc = False
+            db.add(unlabelled)
+            db.commit()
+            r = client.post(client.app.url_path_for('pipedrive-callback'), **pd_webhook(pd_data))
+            assert r.status_code == 200
+            return {'success': True}
+
+        mock_delete_org.side_effect = label_off_then_delete_webhook_arrives
+
+        webhook_data = _set_narc(sample_tc_webhook_data(tc2_cligency_id=1112, tc2_agency_id=2112), True)
+        r = client.post(client.app.url_path_for('tc2-callback'), **tc2_webhook(webhook_data))
+        assert r.status_code == 200
+
+        db.refresh(company)
+        assert (company.narc, company.pd_org_id, company.is_deleted) == (False, None, False)
+
+    async def test_org_deleted_in_pipedrive_marks_narc_company_deleted(self, client, db, test_admin):
+        """
+        A NARC company's org deleted or merged in Pipedrive by anything but its purge marks the company deleted, so it
+        isn't recreated as a duplicate if the label comes off
+        """
+        company = db.create(
+            Company(
+                name='Test Company',
+                sales_person_id=test_admin.id,
+                tc2_cligency_id=1113,
+                tc2_agency_id=2113,
+                pd_org_id=989,
+                narc=True,
+            )
+        )
+        pd_data = {
+            'meta': {'entity': 'organization', 'action': 'deleted'},
+            'data': None,
+            'previous': {'id': 989, COMPANY_PD_FIELD_MAP['hermes_id']: company.id, 'name': company.name},
+        }
+
+        r = client.post(client.app.url_path_for('pipedrive-callback'), **pd_webhook(pd_data))
+        assert r.status_code == 200
+
+        db.refresh(company)
+        assert (company.pd_org_id, company.is_deleted) == (None, True)
 
     @patch('app.pipedrive.tasks.api.create_organisation', new_callable=AsyncMock)
     async def test_unlabelling_leaves_narc_company_marked_deleted(
@@ -886,8 +955,8 @@ class TestNarcCompanyPurgeAndReturn:
     ):
         """
         The open deal the NARC label closed in Hermes, which Pipedrive still has open, is open again when the label
-        comes off, so the sync moves it to the new org rather than marking it lost. A deal never sent to Pipedrive
-        stays as it is
+        comes off, with the company's TC2 status, so the sync moves it to the new org rather than marking it lost. A
+        deal never sent to Pipedrive stays as it is
         """
         company = db.create(
             Company(
@@ -896,6 +965,7 @@ class TestNarcCompanyPurgeAndReturn:
                 tc2_cligency_id=1109,
                 tc2_agency_id=2109,
                 pd_org_id=992,
+                tc2_status='active',
             )
         )
         deal = DealFactory.create_with_db(
@@ -905,6 +975,7 @@ class TestNarcCompanyPurgeAndReturn:
             stage_id=test_stage.id,
             admin_id=test_admin.id,
             pd_deal_id=777,
+            tc2_status='trial',
         )
         unsent_deal = DealFactory.create_with_db(
             db, company_id=company.id, pipeline_id=test_pipeline.id, stage_id=test_stage.id, admin_id=test_admin.id
@@ -978,6 +1049,52 @@ class TestNarcCompanyPurgeAndReturn:
         assert r.status_code == 200
 
         mock_get_deal.assert_called_once_with(776)
+        mock_update_deal.assert_not_called()
+        db.refresh(deal)
+        assert deal.status == Deal.STATUS_LOST
+
+    @patch('app.pipedrive.tasks.api.update_deal', new_callable=AsyncMock)
+    @patch('app.pipedrive.tasks.api.get_deal', new_callable=AsyncMock)
+    @patch('app.pipedrive.tasks.api.create_organisation', new_callable=AsyncMock)
+    async def test_unlabelling_leaves_paying_company_deals_lost(
+        self,
+        mock_create_org,
+        mock_get_deal,
+        mock_update_deal,
+        client,
+        db,
+        test_admin,
+        test_pipeline,
+        test_stage,
+        sample_tc_webhook_data,
+    ):
+        """
+        A paying company's lost deals stay lost when the label comes off, as its sync never reads a deal's status from
+        Pipedrive, so it couldn't set one sales lost back to lost
+        """
+        company = db.create(
+            Company(
+                name='Test Company', sales_person_id=test_admin.id, tc2_cligency_id=1111, tc2_agency_id=2111, narc=True
+            )
+        )
+        deal = DealFactory.create_with_db(
+            db,
+            company_id=company.id,
+            pipeline_id=test_pipeline.id,
+            stage_id=test_stage.id,
+            admin_id=test_admin.id,
+            pd_deal_id=774,
+            status=Deal.STATUS_LOST,
+        )
+        mock_create_org.return_value = {'data': {'id': 1004}}
+
+        webhook_data = _set_narc(sample_tc_webhook_data(tc2_cligency_id=1111, tc2_agency_id=2111), False)
+        webhook_data['events'][0]['subject']['meta_agency']['paid_invoice_count'] = 3
+        r = client.post(client.app.url_path_for('tc2-callback'), **tc2_webhook(webhook_data))
+        assert r.status_code == 200
+
+        mock_create_org.assert_called_once()
+        mock_get_deal.assert_not_called()
         mock_update_deal.assert_not_called()
         db.refresh(deal)
         assert deal.status == Deal.STATUS_LOST

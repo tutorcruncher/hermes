@@ -1110,7 +1110,7 @@ class TestSyncDeal:
     @patch('app.pipedrive.tasks.api.update_deal', new_callable=AsyncMock)
     @patch('app.pipedrive.tasks.api.get_deal', new_callable=AsyncMock)
     async def test_sync_deal_does_not_reopen_closed_deal(self, mock_get, mock_update, mock_get_session, db, test_deal):
-        """A deal Hermes has open that Pipedrive has closed is not reopened in Pipedrive, and takes Pipedrive's status"""
+        """A deal Hermes has open that Pipedrive has closed isn't reopened in Pipedrive, and takes Pipedrive's status"""
         test_deal.pd_deal_id = 999
         db.add(test_deal)
         db.commit()
@@ -1123,6 +1123,26 @@ class TestSyncDeal:
         mock_update.assert_not_called()
         db.refresh(test_deal)
         assert (test_deal.pd_deal_id, test_deal.status) == (999, Deal.STATUS_WON)
+
+    @patch('app.pipedrive.tasks.get_session')
+    @patch('app.pipedrive.tasks.api.update_deal', new_callable=AsyncMock)
+    @patch('app.pipedrive.tasks.api.get_deal', new_callable=AsyncMock)
+    async def test_sync_deal_marks_deal_pipedrive_deleted_deleted(
+        self, mock_get, mock_update, mock_get_session, db, test_deal
+    ):
+        """A deal Hermes has open that Pipedrive has deleted is marked deleted and unlinked, like its delete webhook"""
+        test_deal.pd_deal_id = 999
+        db.add(test_deal)
+        db.commit()
+
+        mock_get_session.return_value = SessionMock(db)
+        mock_get.return_value = {'data': {'status': 'deleted'}}
+
+        await sync_deal(test_deal.id)
+
+        mock_update.assert_not_called()
+        db.refresh(test_deal)
+        assert (test_deal.pd_deal_id, test_deal.status) == (None, Deal.STATUS_DELETED)
 
     @patch('app.pipedrive.tasks.get_session')
     @patch('app.pipedrive.tasks.api.get_deal', new_callable=AsyncMock)
