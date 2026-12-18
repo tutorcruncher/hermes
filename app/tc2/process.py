@@ -59,6 +59,23 @@ def _close_open_deals_if_narc_or_terminated(company: Company, db: DBSession):
             )
 
 
+def _reopen_deals_closed_for_narc(company: Company, db: DBSession):
+    """
+    Reopen the lost deals sent to Pipedrive of a company TC2 no longer labels NARC. The label closed them in Hermes
+    only, as a NARC company isn't synced, so Pipedrive still has them open, and the sync then moves them to the
+    company's new org rather than marking them lost. One sales lost in Pipedrive reopens in Hermes only: the sync never reopens a deal
+    Pipedrive has closed. A terminated company's deals are closed again straight after.
+    """
+    lost_deals = db.exec(
+        select(Deal).where(Deal.company_id == company.id, Deal.status == Deal.STATUS_LOST, Deal.pd_deal_id.is_not(None))
+    ).all()
+    for deal in lost_deals:
+        deal.status = Deal.STATUS_OPEN
+        db.add(deal)
+    if lost_deals:
+        logger.info(f'Reopened deals {[d.id for d in lost_deals]} of company {company.id}, no longer NARC')
+
+
 def _copy_questionnaire_to_open_deals(company: Company, db: DBSession):
     """
     Copy the company's signup questionnaire onto its open deals. TC2 saves the questionnaire in a second write after
@@ -161,11 +178,8 @@ async def process_tc_client(tc_client: TCClient, db: DBSession, create_deal: boo
         old_tc2_status = company.tc2_status
         was_narc = company.narc
         _update_syncable_fields(company, tc_client)
-        if was_narc and not company.narc and company.is_deleted:
-            # Taking the label off says it's a real company, so one marked deleted while NARC (most often by the
-            # delete webhook for the org the purge deleted) gets a new org
-            company.is_deleted = False
-            logger.info(f'Company {company.id} is no longer NARC, bringing it back')
+        if was_narc and not company.narc:
+            _reopen_deals_closed_for_narc(company, db)
         # Copied before the deals are closed, so a terminated company's lost deals say terminated too
         if company.tc2_status != old_tc2_status:
             _copy_tc2_status_to_open_deals(company, db)

@@ -282,6 +282,27 @@ class TestSyncCompanyToPipedrive:
         assert test_contact.is_deleted is True
         assert test_contact.pd_person_id is None
 
+    @patch('app.pipedrive.tasks.api.create_person', new_callable=AsyncMock)
+    @patch('app.pipedrive.tasks.api.create_organisation', new_callable=AsyncMock)
+    async def test_booking_sync_leaves_purged_narc_company_out_of_pipedrive(
+        self, mock_create_org, mock_create_person, db, test_company, test_contact
+    ):
+        """A sales call booked for a NARC company whose org was purged doesn't create a new org, as TC2 would delete
+        it from Pipedrive again"""
+        test_company.narc = True
+        test_company.pd_org_id = None
+        test_contact.pd_person_id = None
+        db.add(test_company)
+        db.add(test_contact)
+        db.commit()
+
+        await sync_company_to_pipedrive(test_company.id, booked_contact_id=test_contact.id)
+
+        mock_create_org.assert_not_called()
+        mock_create_person.assert_not_called()
+        db.refresh(test_company)
+        assert (test_company.pd_org_id, test_company.is_deleted) == (None, False)
+
 
 class TestSyncOrganization:
     """Test sync_organization function"""

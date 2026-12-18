@@ -54,6 +54,9 @@ async def sync_company_to_pipedrive(company_id: int, booked_contact_id: int | No
                     if company.is_deleted:
                         logger.info(f'Company {company_id} is marked as deleted, skipping sync')
                         return
+                    if company.narc:
+                        logger.info(f'Company {company_id} is NARC, skipping sync')
+                        return
 
                     contact_ids = [
                         c.id
@@ -329,43 +332,49 @@ async def sync_meeting_to_pipedrive(meeting_id: int):
 
 async def purge_company_from_pipedrive(company_id: int):
     """
-    Delete a NARC company's org from Pipedrive and unlink it, keeping the company live in Hermes. Unlinked, the
-    company gets a new org if TC2 takes the label off, and Pipedrive's delete webhook for the org finds no company to
-    mark deleted. An org Pipedrive refuses to delete stays linked, so the next NARC update tries again.
+    Delete a NARC company's org from Pipedrive, keeping the company live in Hermes. The org is unlinked before it is
+    deleted, so Pipedrive's delete webhook for it finds no company to mark deleted, and the company gets a new org if
+    TC2 takes the label off. An org Pipedrive refuses to delete is linked again, so the next NARC update tries again.
+    Holds the company's sync lock, so a sync can't use the org while it's being deleted.
     """
     async with _company_sync_locks.acquire(company_id):
-        with logfire.span('purge_company_from_pipedrive'):
-            try:
-                with get_session() as db:
-                    company = db.get(Company, company_id)
-                    if not company:
-                        return
-                    pd_org_id = company.pd_org_id
+        await _purge_company(company_id)
 
+
+async def _purge_company(company_id: int):
+    """Unlink and delete the company's org, see purge_company_from_pipedrive"""
+    with logfire.span('purge_company_from_pipedrive'):
+        try:
+            with get_session() as db:
+                company = db.get(Company, company_id)
+                if not company or not company.narc:
+                    return
+                pd_org_id = company.pd_org_id
                 if pd_org_id:
-                    try:
-                        await api.delete_organisation(pd_org_id)
-                        logger.info(f'Deleted organization {pd_org_id}')
-                    except Exception as e:
-                        if not _is_deleted_in_pipedrive(e, method='DELETE'):
-                            logger.error(f'Error deleting organization {pd_org_id}: {e}')
-                            return
-                    _unlink_org(company_id, pd_org_id)
+                    _set_pd_org_id(db, company, None)
 
-                logger.info(f'Purged company {company_id} from Pipedrive')
-            except Exception as e:
-                logger.error(f'Error purging company {company_id}: {e}', exc_info=True)
+            if pd_org_id:
+                try:
+                    await api.delete_organisation(pd_org_id)
+                    logger.info(f'Deleted organization {pd_org_id}')
+                except Exception as e:
+                    if not _is_deleted_in_pipedrive(e, method='DELETE'):
+                        logger.error(f'Error deleting organization {pd_org_id}: {e}')
+                        with get_session() as db:
+                            _set_pd_org_id(db, db.get(Company, company_id), pd_org_id)
+                        return
+
+            logger.info(f'Purged company {company_id} from Pipedrive')
+        except Exception as e:
+            logger.error(f'Error purging company {company_id}: {e}', exc_info=True)
 
 
-def _unlink_org(company_id: int, pd_org_id: int) -> None:
-    """Clear the company's Pipedrive org id if it still holds the deleted org"""
-    with get_session() as db:
-        company = db.get(Company, company_id)
-        if company and company.pd_org_id == pd_org_id:
-            company.pd_org_id = None
-            db.add(company)
-            db.commit()
-            logger.info(f'Unlinked deleted organization {pd_org_id} from company {company_id}')
+def _set_pd_org_id(db: DBSession, company: Company, pd_org_id: int | None) -> None:
+    """Link the company to a Pipedrive org, or unlink it with None"""
+    company.pd_org_id = pd_org_id
+    db.add(company)
+    db.commit()
+    logger.info(f'Set pd_org_id of company {company.id} to {pd_org_id}')
 
 
 def _deal_company_needing_contact(db, deal_id: int, pd_person_id: int) -> int | None:
@@ -479,6 +488,7 @@ def _is_deleted_in_pipedrive(e: Exception, method: str = 'GET') -> bool:
     Whether the error says Pipedrive no longer has the object, see api.is_not_found.
     Syncs only trust the GET: a PATCH after a successful GET can fail for another reason, such as a missing linked
     object.
+    The purge trusts the answer to its own DELETE.
     """
     if not isinstance(e, httpx.HTTPStatusError) or e.request.method != method:
         return False
