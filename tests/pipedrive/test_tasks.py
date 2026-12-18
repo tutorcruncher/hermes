@@ -282,6 +282,27 @@ class TestSyncCompanyToPipedrive:
         assert test_contact.is_deleted is True
         assert test_contact.pd_person_id is None
 
+    @patch('app.pipedrive.tasks.api.create_person', new_callable=AsyncMock)
+    @patch('app.pipedrive.tasks.api.create_organisation', new_callable=AsyncMock)
+    async def test_booking_sync_leaves_purged_narc_company_out_of_pipedrive(
+        self, mock_create_org, mock_create_person, db, test_company, test_contact
+    ):
+        """A sales call booked for a NARC company whose org was purged doesn't create a new org, as TC2 would delete
+        it from Pipedrive again"""
+        test_company.narc = True
+        test_company.pd_org_id = None
+        test_contact.pd_person_id = None
+        db.add(test_company)
+        db.add(test_contact)
+        db.commit()
+
+        await sync_company_to_pipedrive(test_company.id, booked_contact_id=test_contact.id)
+
+        mock_create_org.assert_not_called()
+        mock_create_person.assert_not_called()
+        db.refresh(test_company)
+        assert (test_company.pd_org_id, test_company.is_deleted) == (None, False)
+
 
 class TestSyncOrganization:
     """Test sync_organization function"""
@@ -1089,7 +1110,7 @@ class TestSyncDeal:
     @patch('app.pipedrive.tasks.api.update_deal', new_callable=AsyncMock)
     @patch('app.pipedrive.tasks.api.get_deal', new_callable=AsyncMock)
     async def test_sync_deal_does_not_reopen_closed_deal(self, mock_get, mock_update, mock_get_session, db, test_deal):
-        """Test that sync_deal skips updates if remote deal is no longer open"""
+        """A deal Hermes has open that Pipedrive has closed isn't reopened in Pipedrive, and takes Pipedrive's status"""
         test_deal.pd_deal_id = 999
         db.add(test_deal)
         db.commit()
@@ -1101,7 +1122,53 @@ class TestSyncDeal:
 
         mock_update.assert_not_called()
         db.refresh(test_deal)
-        assert test_deal.pd_deal_id == 999
+        assert (test_deal.pd_deal_id, test_deal.status) == (999, Deal.STATUS_WON)
+
+    @patch('app.pipedrive.tasks.get_session')
+    @patch('app.pipedrive.tasks.api.update_deal', new_callable=AsyncMock)
+    @patch('app.pipedrive.tasks.api.get_deal', new_callable=AsyncMock)
+    async def test_sync_deal_leaves_deal_closed_during_its_read(
+        self, mock_get, mock_update, mock_get_session, db, test_deal
+    ):
+        """A deal the deal webhook closes while the sync reads it from Pipedrive keeps the webhook's status"""
+        test_deal.pd_deal_id = 999
+        db.add(test_deal)
+        db.commit()
+        mock_get_session.return_value = SessionMock(db)
+
+        async def webhook_wins_deal_during_read(pd_deal_id):
+            test_deal.status = Deal.STATUS_WON
+            db.add(test_deal)
+            db.commit()
+            return {'data': {'status': 'lost'}}
+
+        mock_get.side_effect = webhook_wins_deal_during_read
+
+        await sync_deal(test_deal.id)
+
+        mock_update.assert_not_called()
+        db.refresh(test_deal)
+        assert (test_deal.pd_deal_id, test_deal.status) == (999, Deal.STATUS_WON)
+
+    @patch('app.pipedrive.tasks.get_session')
+    @patch('app.pipedrive.tasks.api.update_deal', new_callable=AsyncMock)
+    @patch('app.pipedrive.tasks.api.get_deal', new_callable=AsyncMock)
+    async def test_sync_deal_marks_deal_pipedrive_deleted_deleted(
+        self, mock_get, mock_update, mock_get_session, db, test_deal
+    ):
+        """A deal Hermes has open that Pipedrive has deleted is marked deleted and unlinked, like its delete webhook"""
+        test_deal.pd_deal_id = 999
+        db.add(test_deal)
+        db.commit()
+
+        mock_get_session.return_value = SessionMock(db)
+        mock_get.return_value = {'data': {'status': 'deleted'}}
+
+        await sync_deal(test_deal.id)
+
+        mock_update.assert_not_called()
+        db.refresh(test_deal)
+        assert (test_deal.pd_deal_id, test_deal.status) == (None, Deal.STATUS_DELETED)
 
     @patch('app.pipedrive.tasks.get_session')
     @patch('app.pipedrive.tasks.api.get_deal', new_callable=AsyncMock)

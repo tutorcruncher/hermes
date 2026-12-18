@@ -5,12 +5,20 @@ from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
+from app.core import redis as core_redis
 from app.core.database import DBSession
 from app.main_app.models import Admin, Company, Contact, Deal, Pipeline, Stage
 from app.pipedrive.field_mappings import COMPANY_PD_FIELD_MAP, CONTACT_PD_FIELD_MAP, DEAL_PD_FIELD_MAP
 from app.pipedrive.models import Organisation, PDDeal, PDPipeline, PDStage, Person
 
 logger = logging.getLogger('hermes.pipedrive')
+
+PURGED_ORG_SECONDS = 24 * 3600
+
+
+def purged_org_key(pd_org_id: int) -> str:
+    """The Redis key marking an org a NARC purge is deleting, so its delete webhook only unlinks the company"""
+    return f'hermes:narc-purged-org:{pd_org_id}'
 
 
 def _contact_from_pd_person(pd_person: Person, company_id: int) -> Contact:
@@ -271,6 +279,20 @@ class OrganisationProcessor(_LinkedObjProcessor):
         if pd_obj.support_person_id and pd_obj.support_person_id in self.hermes_admin_ids:
             kwargs['support_person_id'] = self.hermes_admin_ids[pd_obj.support_person_id]
         return Company(**kwargs)
+
+    async def delete_obj(self, pd_obj: Organisation):
+        """
+        The org a NARC purge deleted is only unlinked from its company, which stays live and gets a new org if TC2 takes
+        the label off. Any other delete, by sales or a merge, marks the company deleted
+        """
+        company = self._linked_obj(pd_obj)
+        if company and await core_redis.redis_client.exists(purged_org_key(pd_obj.id)):
+            company.pd_org_id = None
+            self.db.add(company)
+            self.db.commit()
+            logger.info(f'Unlinked organization {pd_obj.id} deleted by the purge from company {company.id}')
+            return None
+        return await super().delete_obj(pd_obj)
 
     def _listed_id(self, pd_obj: Organisation) -> int:
         """

@@ -6,6 +6,7 @@ import logfire
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
+from app.core import redis as core_redis
 from app.core.database import DBSession, get_session
 from app.core.locks import RedisLockRegistry
 from app.main_app.models import Company, Contact, Deal, Meeting
@@ -17,7 +18,12 @@ from app.pipedrive.field_mappings import (
     DEAL_PD_FIELD_MAP,
 )
 from app.pipedrive.models import Person
-from app.pipedrive.process import find_or_create_pd_contact, mark_deleted_from_pipedrive
+from app.pipedrive.process import (
+    PURGED_ORG_SECONDS,
+    find_or_create_pd_contact,
+    mark_deleted_from_pipedrive,
+    purged_org_key,
+)
 
 logger = logging.getLogger('hermes.pipedrive')
 
@@ -37,8 +43,9 @@ async def sync_company_to_pipedrive(company_id: int, booked_contact_id: int | No
     This is called after TC2 or Callbooker updates.
 
     When Pipedrive no longer has the org, a person or a deal, it is marked deleted in Hermes, as the delete webhook
-    would do. A sales call booking passes the booked contact, so the booking always reaches Pipedrive: the company
-    and that contact are brought back if they were marked deleted, and a gone org or person is recreated.
+    would do. A sales call booking passes the booked contact, so the booking reaches Pipedrive: the company and that
+    contact are brought back if they were marked deleted, and a gone org or person is recreated. A NARC company is
+    never synced, as TC2 would delete it from Pipedrive again.
     """
     recreate_on_404 = booked_contact_id is not None
     async with _company_sync_locks.acquire(company_id):
@@ -53,6 +60,9 @@ async def sync_company_to_pipedrive(company_id: int, booked_contact_id: int | No
                         _bring_back_for_booking(db, company, booked_contact_id)
                     if company.is_deleted:
                         logger.info(f'Company {company_id} is marked as deleted, skipping sync')
+                        return
+                    if company.narc:
+                        logger.info(f'Company {company_id} is NARC, skipping sync')
                         return
 
                     contact_ids = [
@@ -272,6 +282,15 @@ async def sync_deal(deal_id: int, only_syncable_deal_fields: bool = False):
                 and 'status' in changed_fields
             ):
                 logger.info(f'Skipping update for deal {deal_id} because PipeDrive status {pd_status} is not open')
+                if pd_status == Deal.STATUS_DELETED:
+                    _mark_deleted_after_404(Deal, deal_id, 'pd_deal_id', pd_deal_id)
+                else:
+                    with get_session() as db:
+                        deal = db.get(Deal, deal_id)
+                        if deal.status == Deal.STATUS_OPEN:
+                            deal.status = pd_status
+                            db.add(deal)
+                            db.commit()
                 return
 
             if changed_fields:
@@ -328,25 +347,69 @@ async def sync_meeting_to_pipedrive(meeting_id: int):
 
 
 async def purge_company_from_pipedrive(company_id: int):
-    """Delete a company and all related data from Pipedrive (for NARC companies)"""
+    """
+    Delete a NARC company's org from Pipedrive and unlink it, keeping the company live in Hermes, so it gets a new org
+    if TC2 takes the label off. The org is marked in Redis first, so Pipedrive's delete webhook for it also only
+    unlinks the company, where a delete by sales or a merge marks the company deleted. An org Pipedrive no longer has
+    was merged or deleted there, so the company is marked deleted too, as a sync would. An org Pipedrive refuses to
+    delete stays linked and loses its mark, so the next NARC update tries again. Holds the company's sync lock, so a
+    sync can't use the org while it's being deleted.
+    """
+    async with _company_sync_locks.acquire(company_id):
+        await _purge_company(company_id)
+
+
+async def _purge_company(company_id: int):
+    """Delete and unlink the company's org, see purge_company_from_pipedrive"""
     with logfire.span('purge_company_from_pipedrive'):
         try:
             with get_session() as db:
                 company = db.get(Company, company_id)
-                if not company:
+                if not company or not company.narc:
                     return
                 pd_org_id = company.pd_org_id
 
             if pd_org_id:
+                await core_redis.redis_client.set(purged_org_key(pd_org_id), company_id, ex=PURGED_ORG_SECONDS)
                 try:
                     await api.delete_organisation(pd_org_id)
-                    logger.info(f'Deleted organization {pd_org_id}')
                 except Exception as e:
-                    logger.error(f'Error deleting organization {pd_org_id}: {e}')
+                    await core_redis.redis_client.delete(purged_org_key(pd_org_id))
+                    if _is_deleted_in_pipedrive(e, method='DELETE'):
+                        _mark_purged_company_deleted(company_id, pd_org_id)
+                    else:
+                        logger.error(f'Error deleting organization {pd_org_id}: {e}')
+                    return
+                logger.info(f'Deleted organization {pd_org_id}')
+                _unlink_org(company_id, pd_org_id)
 
             logger.info(f'Purged company {company_id} from Pipedrive')
         except Exception as e:
             logger.error(f'Error purging company {company_id}: {e}', exc_info=True)
+
+
+def _mark_purged_company_deleted(company_id: int, pd_org_id: int) -> None:
+    """
+    Pipedrive no longer had the org the purge tried to delete, so it was merged or deleted there, and the company is
+    marked deleted so it isn't recreated if the label comes off. That holds even if the delete webhook for it arrived
+    during the purge and only unlinked the company, taking the delete for the purge's
+    """
+    with get_session() as db:
+        company = db.get(Company, company_id)
+        company.pd_org_id = pd_org_id
+        logger.warning(f'Pipedrive no longer has organization {pd_org_id}, marking company {company_id} deleted')
+        mark_deleted_from_pipedrive(db, company, 'pd_org_id')
+
+
+def _unlink_org(company_id: int, pd_org_id: int) -> None:
+    """Clear the company's Pipedrive org id if it still holds the deleted org, as the delete webhook may have already"""
+    with get_session() as db:
+        company = db.get(Company, company_id)
+        if company.pd_org_id == pd_org_id:
+            company.pd_org_id = None
+            db.add(company)
+            db.commit()
+            logger.info(f'Unlinked deleted organization {pd_org_id} from company {company_id}')
 
 
 def _deal_company_needing_contact(db, deal_id: int, pd_person_id: int) -> int | None:
@@ -460,6 +523,7 @@ def _is_deleted_in_pipedrive(e: Exception, method: str = 'GET') -> bool:
     Whether the error says Pipedrive no longer has the object, see api.is_not_found.
     Syncs only trust the GET: a PATCH after a successful GET can fail for another reason, such as a missing linked
     object.
+    The purge trusts the answer to its own DELETE.
     """
     if not isinstance(e, httpx.HTTPStatusError) or e.request.method != method:
         return False
