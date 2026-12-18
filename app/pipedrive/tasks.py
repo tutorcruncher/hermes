@@ -352,8 +352,8 @@ async def purge_company_from_pipedrive(company_id: int):
     if TC2 takes the label off. The org is marked in Redis first, so Pipedrive's delete webhook for it also only
     unlinks the company, where a delete by sales or a merge marks the company deleted. An org Pipedrive no longer has
     was merged or deleted there, so the company is marked deleted too, as a sync would. An org Pipedrive refuses to
-    delete stays linked, so the next NARC update tries again. Holds the company's sync lock, so a sync can't use the
-    org while it's being deleted.
+    delete stays linked and loses its mark, so the next NARC update tries again. Holds the company's sync lock, so a
+    sync can't use the org while it's being deleted.
     """
     async with _company_sync_locks.acquire(company_id):
         await _purge_company(company_id)
@@ -374,9 +374,9 @@ async def _purge_company(company_id: int):
                 try:
                     await api.delete_organisation(pd_org_id)
                 except Exception as e:
+                    await core_redis.redis_client.delete(purged_org_key(pd_org_id))
                     if _is_deleted_in_pipedrive(e, method='DELETE'):
-                        # Merged into another org or deleted in Pipedrive, so it isn't recreated if the label comes off
-                        _mark_deleted_after_404(Company, company_id, 'pd_org_id', pd_org_id)
+                        _mark_purged_company_deleted(company_id, pd_org_id)
                     else:
                         logger.error(f'Error deleting organization {pd_org_id}: {e}')
                     return
@@ -386,6 +386,19 @@ async def _purge_company(company_id: int):
             logger.info(f'Purged company {company_id} from Pipedrive')
         except Exception as e:
             logger.error(f'Error purging company {company_id}: {e}', exc_info=True)
+
+
+def _mark_purged_company_deleted(company_id: int, pd_org_id: int) -> None:
+    """
+    Pipedrive no longer had the org the purge tried to delete, so it was merged or deleted there, and the company is
+    marked deleted so it isn't recreated if the label comes off. That holds even if the delete webhook for it arrived
+    during the purge and only unlinked the company, taking the delete for the purge's
+    """
+    with get_session() as db:
+        company = db.get(Company, company_id)
+        company.pd_org_id = pd_org_id
+        logger.warning(f'Pipedrive no longer has organization {pd_org_id}, marking company {company_id} deleted')
+        mark_deleted_from_pipedrive(db, company, 'pd_org_id')
 
 
 def _unlink_org(company_id: int, pd_org_id: int) -> None:

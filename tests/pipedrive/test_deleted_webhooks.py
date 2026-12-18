@@ -8,8 +8,10 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from sqlmodel import select
 
+from app.core import redis as core_redis
 from app.main_app.models import Company, Deal
 from app.pipedrive.field_mappings import COMPANY_PD_FIELD_MAP, DEAL_PD_FIELD_MAP
+from app.pipedrive.process import purged_org_key
 from app.pipedrive.tasks import purge_company_from_pipedrive
 from tests.factories import DealFactory
 from tests.helpers import pd_webhook, pipedrive_http_error, tc2_webhook
@@ -863,6 +865,7 @@ class TestNarcCompanyPurgeAndReturn:
         mock_delete_org.assert_called_once_with(997)
         db.refresh(company)
         assert (company.pd_org_id, company.is_deleted) == (997, False)
+        assert await core_redis.redis_client.exists(purged_org_key(997)) == 0
 
     @patch('app.pipedrive.tasks.api.delete_organisation', new_callable=AsyncMock)
     async def test_purge_marks_deleted_company_whose_org_pipedrive_no_longer_has(
@@ -889,6 +892,45 @@ class TestNarcCompanyPurgeAndReturn:
 
         db.refresh(company)
         assert (company.pd_org_id, company.is_deleted) == (None, True)
+
+    @patch('app.pipedrive.tasks.api.delete_organisation', new_callable=AsyncMock)
+    async def test_purge_marks_company_deleted_when_org_merged_during_delete(
+        self, mock_delete_org, client, db, test_admin, sample_tc_webhook_data
+    ):
+        """
+        An org sales delete or merge while the purge's DELETE waits is marked deleted when that DELETE gets a 404,
+        though its delete webhook arrived first and only unlinked the company, taking the delete for the purge's
+        """
+        company = db.create(
+            Company(
+                name='Test Company',
+                sales_person_id=test_admin.id,
+                tc2_cligency_id=1114,
+                tc2_agency_id=2114,
+                pd_org_id=988,
+            )
+        )
+        pd_data = {
+            'meta': {'entity': 'organization', 'action': 'deleted'},
+            'data': None,
+            'previous': {'id': 988, COMPANY_PD_FIELD_MAP['hermes_id']: company.id, 'name': company.name},
+        }
+
+        async def merged_before_delete(pd_org_id):
+            db.expire_all()
+            r = client.post(client.app.url_path_for('pipedrive-callback'), **pd_webhook(pd_data))
+            assert r.status_code == 200
+            raise pipedrive_http_error(404, 'organizations/988', method='DELETE')
+
+        mock_delete_org.side_effect = merged_before_delete
+
+        webhook_data = _set_narc(sample_tc_webhook_data(tc2_cligency_id=1114, tc2_agency_id=2114), True)
+        r = client.post(client.app.url_path_for('tc2-callback'), **tc2_webhook(webhook_data))
+        assert r.status_code == 200
+
+        db.refresh(company)
+        assert (company.pd_org_id, company.is_deleted) == (None, True)
+        assert await core_redis.redis_client.exists(purged_org_key(988)) == 0
 
     @patch('app.pipedrive.tasks.api.delete_organisation', new_callable=AsyncMock)
     async def test_second_narc_update_sends_no_delete(

@@ -13,7 +13,7 @@ from app.pipedrive.models import Organisation, PDDeal, PDPipeline, PDStage, Pers
 
 logger = logging.getLogger('hermes.pipedrive')
 
-PURGED_ORG_SECONDS = 3600
+PURGED_ORG_SECONDS = 24 * 3600
 
 
 def purged_org_key(pd_org_id: int) -> str:
@@ -283,7 +283,7 @@ class OrganisationProcessor(_LinkedObjProcessor):
     async def delete_obj(self, pd_obj: Organisation):
         """
         The org a NARC purge deleted is only unlinked from its company, which stays live and gets a new org if TC2 takes
-        the label off. Any other delete, by sales or a merge, marks the company deleted as before
+        the label off. Any other delete, by sales or a merge, marks the company deleted
         """
         company = self._linked_obj(pd_obj)
         if company and await core_redis.redis_client.exists(purged_org_key(pd_obj.id)):

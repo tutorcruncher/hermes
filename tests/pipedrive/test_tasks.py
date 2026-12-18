@@ -1127,6 +1127,32 @@ class TestSyncDeal:
     @patch('app.pipedrive.tasks.get_session')
     @patch('app.pipedrive.tasks.api.update_deal', new_callable=AsyncMock)
     @patch('app.pipedrive.tasks.api.get_deal', new_callable=AsyncMock)
+    async def test_sync_deal_leaves_deal_closed_during_its_read(
+        self, mock_get, mock_update, mock_get_session, db, test_deal
+    ):
+        """A deal the deal webhook closes while the sync reads it from Pipedrive keeps the webhook's status"""
+        test_deal.pd_deal_id = 999
+        db.add(test_deal)
+        db.commit()
+        mock_get_session.return_value = SessionMock(db)
+
+        async def webhook_wins_deal_during_read(pd_deal_id):
+            test_deal.status = Deal.STATUS_WON
+            db.add(test_deal)
+            db.commit()
+            return {'data': {'status': 'lost'}}
+
+        mock_get.side_effect = webhook_wins_deal_during_read
+
+        await sync_deal(test_deal.id)
+
+        mock_update.assert_not_called()
+        db.refresh(test_deal)
+        assert (test_deal.pd_deal_id, test_deal.status) == (999, Deal.STATUS_WON)
+
+    @patch('app.pipedrive.tasks.get_session')
+    @patch('app.pipedrive.tasks.api.update_deal', new_callable=AsyncMock)
+    @patch('app.pipedrive.tasks.api.get_deal', new_callable=AsyncMock)
     async def test_sync_deal_marks_deal_pipedrive_deleted_deleted(
         self, mock_get, mock_update, mock_get_session, db, test_deal
     ):
