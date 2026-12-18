@@ -159,7 +159,13 @@ async def process_tc_client(tc_client: TCClient, db: DBSession, create_deal: boo
     if company:
         old_questionnaire = company.signup_questionnaire
         old_tc2_status = company.tc2_status
+        was_narc = company.narc
         _update_syncable_fields(company, tc_client)
+        if was_narc and not company.narc and company.is_deleted:
+            # Taking the label off says it's a real company, so one marked deleted while NARC (most often by the
+            # delete webhook for the org the purge deleted) gets a new org
+            company.is_deleted = False
+            logger.info(f'Company {company.id} is no longer NARC, bringing it back')
         # Copied before the deals are closed, so a terminated company's lost deals say terminated too
         if company.tc2_status != old_tc2_status:
             _copy_tc2_status_to_open_deals(company, db)
