@@ -27,7 +27,7 @@ Objects are named differently depending on the system:
 | Hermes   | TutorCruncher | Pipedrive    | Description                                                       |  
 |----------|---------------|--------------|-------------------------------------------------------------------|  
 | Company  | Cligency      | Organisation | A business that is a potential/current customer of TutorCruncher |  
-| Contact  | SR            | Person       | Someone who works for the Company                                |  
+| Contact  | Administrator | Person       | Someone who works for the Company                                |  
 | Deal     |               | Deal         | A potential sale with a Company                                  |  
 | Meeting  |               | Activity     | A meeting with a Contact                                         |
 | Pipeline |               | Pipeline     | The sales pipelines in Pipedrive                                 |  
@@ -443,7 +443,7 @@ This approach:
 ### Sync Flow
 
 **TC2 → Hermes → Pipedrive:**
-1. TC2 sends webhook when client/SR changes
+1. TC2 sends webhook when a client or its admins change
 2. Hermes processes webhook and updates database
 3. Background task syncs changes to Pipedrive
 

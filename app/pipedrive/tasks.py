@@ -13,6 +13,7 @@ from app.pipedrive import api
 from app.pipedrive.field_mappings import (
     COMPANY_PD_ENUM_OPTION_MAP,
     COMPANY_PD_FIELD_MAP,
+    CONTACT_PD_ENUM_OPTION_MAP,
     CONTACT_PD_FIELD_MAP,
     DEAL_PD_FIELD_MAP,
 )
@@ -154,6 +155,7 @@ async def sync_person(contact_id: int, recreate_on_404: bool = False):
             logger.info(f'Contact {contact_id} is marked as deleted, skipping sync')
             return
         person_data = _contact_to_person_data(contact, db)
+        subscribe_to_marketing = _subscribes_to_marketing(contact, db.get(Company, contact.company_id))
         pd_person_id = contact.pd_person_id
 
     if pd_person_id:
@@ -181,7 +183,8 @@ async def sync_person(contact_id: int, recreate_on_404: bool = False):
             return
         try:
             # Only on create — PD allows each status transition once, don't overwrite manual unsubscribes.
-            person_data['marketing_status'] = 'subscribed'
+            if subscribe_to_marketing:
+                person_data['marketing_status'] = 'subscribed'
             result = await api.create_person(person_data)
             new_pd_person_id = result['data']['id']
 
@@ -483,9 +486,18 @@ def _mark_deleted_after_404(
             mark_deleted_from_pipedrive(db, obj, pd_id_field)
 
 
-def _bool_to_pd_enum_option(field_name: str, value: bool) -> int | None:
-    """Map a Hermes bool to a Pipedrive single-option (enum) field option ID."""
-    options = COMPANY_PD_ENUM_OPTION_MAP.get(field_name)
+def _subscribes_to_marketing(contact: Contact, company: Company | None) -> bool:
+    """
+    Whether a new person for the contact is subscribed to marketing. A contact from before TC2 sent admins is, as it
+    always was; of a company's TC2 admins only the one who signed the company up is, as the others never agreed to it.
+    """
+    if contact.tc2_admin_email is None:
+        return True
+    return bool(company and company.signup_email) and contact.tc2_admin_email.lower() == company.signup_email.lower()
+
+
+def _bool_to_pd_enum_option(options: dict | None, value: bool) -> int | None:
+    """Map a Hermes bool to a Pipedrive single-option (enum) field option ID, from that field's options."""
     if not options:
         return None
     if value:
@@ -536,7 +548,7 @@ def _company_to_org_data(company: Company) -> dict:
 
         # Pipedrive has no native boolean field type — use enum option IDs where configured.
         if isinstance(value, bool):
-            enum_option_id = _bool_to_pd_enum_option(field_name, value)
+            enum_option_id = _bool_to_pd_enum_option(COMPANY_PD_ENUM_OPTION_MAP.get(field_name), value)
             if enum_option_id is None:
                 continue
             value = enum_option_id
@@ -575,6 +587,10 @@ def _contact_to_person_data(contact: Contact, db) -> dict:
     for field_name, pd_field_id in CONTACT_PD_FIELD_MAP.items():
         if field_name == 'hermes_id':
             custom_fields[pd_field_id] = str(contact.id)
+        elif field_name == 'tc2_admin_active' and contact.tc2_admin_active is not None:
+            option_id = _bool_to_pd_enum_option(CONTACT_PD_ENUM_OPTION_MAP.get(field_name), contact.tc2_admin_active)
+            if option_id is not None:
+                custom_fields[pd_field_id] = option_id
 
     data['custom_fields'] = custom_fields
     return data

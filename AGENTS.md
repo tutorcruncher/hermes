@@ -33,7 +33,14 @@ Hermes is a sales integration system that connects three external systems:
 
 **Glossary:**
 - **Company** = Cligency (TC2) = Organisation (Pipedrive)
-- **Contact** = SR (TC2) = Person (Pipedrive)
+- **Contact** = Administrator (TC2) = Person (Pipedrive). TC2 sends a company's live admins (one per email, owners
+  first) as `meta_agency.admins` on each Client webhook; `sync_tc2_admins` gives each a contact and sets
+  `tc2_admin_active` False on a contact TC2 stops listing. Sales own a contact's details once it exists, so only
+  `tc2_admin_id`, `tc2_admin_email` and `tc2_admin_active` are written to an existing one. The admin id is looked
+  up across all companies (sales may move a person to another org); an id TC2 sends with a new email is a new
+  person. Of a company's TC2 admins, only the one whose email is the company's `signup_email` is subscribed to
+  marketing when their Pipedrive person is created. `tc2_admin_active` isn't sent until its Yes/No option ids are
+  filled in `field_mappings.py`.
 - **Deal** = Deal (Pipedrive only)
 - **Meeting** = Activity (Pipedrive)
 
