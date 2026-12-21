@@ -76,11 +76,10 @@ _DEFAULT_CONTACT_PD_FIELD_MAP = {
     'tc2_admin_active': 'TC2_ADMIN_ACTIVE_FIELD_KEY',
 }
 
+# Empty until the field is made in Pipedrive (create_pipedrive_fields.py) and its Yes/No option ids are filled in here;
+# until then tc2_admin_active isn't sent.
 _DEFAULT_CONTACT_PD_ENUM_OPTION_MAP = {
-    'tc2_admin_active': {
-        'yes': 0,
-        'no': 0,
-    },
+    'tc2_admin_active': {},
 }
 
 COMPANY_PD_FIELD_MAP = _DEFAULT_COMPANY_PD_FIELD_MAP.copy()

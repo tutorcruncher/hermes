@@ -249,15 +249,19 @@ def sync_tc2_admins(company: Company, admins: list[TCAdmin], db: DBSession) -> C
     owners first) for a new deal.
 
     An admin's contact is found by their TC2 admin id, then by email, and a contact is created for an admin with
-    neither. Sales own a contact's details once it exists, so a found contact only gets its TC2 admin id and
-    tc2_admin_active. A contact TC2 manages (one with a TC2 id or a tc2_admin_active) that isn't listed gets
+    neither. The id is looked up across every company, as sales can move a person to another org in Pipedrive, and
+    that contact stays where sales put it. An id TC2 now sends with a different email is a new person (the
+    Administrator moved onto another user, or the user's email changed), so the old contact loses the id. Sales own
+    a contact's details once it exists, so a found contact only gets its TC2 admin id, email and tc2_admin_active. A
+    contact of the company TC2 manages (one with a TC2 id or a tc2_admin_active) that isn't listed gets
     tc2_admin_active False, which is how Pipedrive shows they're no longer an admin. Contacts the callbooker or
     Pipedrive made are left alone until an admin's email matches one.
     """
     contacts = db.exec(
         select(Contact).where(Contact.company_id == company.id).order_by(Contact.is_deleted, Contact.id)
     ).all()
-    by_admin_id = {c.tc2_admin_id: c for c in contacts if c.tc2_admin_id}
+    admin_contacts = db.exec(select(Contact).where(Contact.tc2_admin_id.in_([admin.id for admin in admins]))).all()
+    by_admin_id = {c.tc2_admin_id: c for c in admin_contacts}
     by_email = {}
     for contact in contacts:
         if contact.email:
@@ -266,7 +270,15 @@ def sync_tc2_admins(company: Company, admins: list[TCAdmin], db: DBSession) -> C
     listed_contact_ids = set()
     first_contact = None
     for admin in admins:
-        contact = by_admin_id.get(admin.id) or by_email.get(admin.email.lower())
+        contact = by_admin_id.get(admin.id)
+        if contact and contact.tc2_admin_email and contact.tc2_admin_email.lower() != admin.email.lower():
+            contact.tc2_admin_id = None
+            contact.tc2_admin_active = False
+            db.add(contact)
+            # Flushed now, as the unique tc2_admin_id may go onto another contact in this same loop
+            db.flush()
+            contact = None
+        contact = contact or by_email.get(admin.email.lower())
         if contact:
             contact.tc2_admin_id = admin.id
             listed_contact_ids.add(contact.id)
@@ -280,8 +292,10 @@ def sync_tc2_admins(company: Company, admins: list[TCAdmin], db: DBSession) -> C
                 phone=admin.phone[:255] if admin.phone else None,
                 country=company.country,
             )
+        contact.tc2_admin_email = admin.email[:255]
         contact.tc2_admin_active = True
         db.add(contact)
+        db.flush()
         if first_contact is None:
             first_contact = contact
 

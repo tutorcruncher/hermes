@@ -55,6 +55,7 @@ CONTACT_FIELDS = {
     'tc2_admin_id',
     'tc2_sr_id',
     'tc2_admin_active',
+    'tc2_admin_email',
     'first_name',
     'last_name',
     'email',
@@ -76,6 +77,7 @@ def contact_dict(admin: dict, **kwargs) -> dict:
         'tc2_admin_id': admin['id'],
         'tc2_sr_id': None,
         'tc2_admin_active': True,
+        'tc2_admin_email': admin['email'],
         'first_name': admin['first_name'],
         'last_name': admin['last_name'],
         'email': admin['email'],
@@ -106,6 +108,7 @@ class TestTC2Admins:
                 'tc2_admin_id': None,
                 'tc2_sr_id': 789,
                 'tc2_admin_active': None,
+                'tc2_admin_email': None,
                 'first_name': 'Olive',
                 'last_name': 'Owner',
                 'email': 'owner@example.com',
@@ -169,6 +172,7 @@ class TestTC2Admins:
                 'tc2_admin_id': None,
                 'tc2_sr_id': 790,
                 'tc2_admin_active': False,
+                'tc2_admin_email': None,
                 'first_name': 'Gone',
                 'last_name': 'Admin',
                 'email': 'gone@example.com',
@@ -192,6 +196,7 @@ class TestTC2Admins:
                 'tc2_admin_id': None,
                 'tc2_sr_id': None,
                 'tc2_admin_active': None,
+                'tc2_admin_email': None,
                 'first_name': 'Bea',
                 'last_name': 'Booker',
                 'email': 'bea@example.com',
@@ -226,6 +231,64 @@ class TestTC2Admins:
 
         assert company_contacts(db) == [contact_dict(OWNER), contact_dict(ADMIN, is_deleted=True)]
 
+    async def test_admin_whose_contact_sales_moved_to_another_company_keeps_it(
+        self, mock_sync, client, db, client_data, test_company
+    ):
+        """
+        An admin's contact that sales moved to another org in Pipedrive is still found by the admin's TC2 id, so the
+        company's sync doesn't try to give a second contact the same id, and the contact stays where sales put it
+        """
+        post_client_webhook(client, client_data)
+        admin_contact = db.exec(select(Contact).where(Contact.tc2_admin_id == ADMIN['id'])).one()
+        admin_contact.company_id = test_company.id
+        admin_contact.tc2_admin_active = False
+        db.add(admin_contact)
+        db.commit()
+
+        post_client_webhook(client, client_data)
+
+        assert mock_sync.call_count == 2
+        assert company_contacts(db) == [contact_dict(OWNER)]
+        db.refresh(admin_contact)
+        assert admin_contact.model_dump(include=CONTACT_FIELDS) == contact_dict(ADMIN)
+        assert admin_contact.company_id == test_company.id
+
+    async def test_admin_tc2_moves_onto_another_person_gets_a_new_contact(self, mock_sync, client, db, client_data):
+        """
+        When TC2 sends an admin id with a different email (the Administrator moved onto another user, or the user's
+        email changed), the admin is a new person: the old contact loses the id and is marked not active
+        """
+        post_client_webhook(client, client_data)
+        new_person = {
+            'id': ADMIN['id'],
+            'email': 'bea@example.com',
+            'first_name': 'Bea',
+            'last_name': 'New',
+            'phone': None,
+        }
+
+        client_data['meta_agency']['admins'] = [OWNER, new_person]
+        post_client_webhook(client, client_data)
+
+        assert company_contacts(db) == [
+            contact_dict(OWNER),
+            contact_dict(ADMIN, tc2_admin_id=None, tc2_admin_active=False),
+            contact_dict(new_person),
+        ]
+
+    async def test_admin_tc2_moves_onto_an_existing_contact_takes_it_over(self, mock_sync, client, db, client_data):
+        """An admin id that moves onto a person who already has a contact at the company takes that contact"""
+        post_client_webhook(client, client_data)
+        moved = {**OWNER, 'id': ADMIN['id']}
+
+        client_data['meta_agency']['admins'] = [moved]
+        post_client_webhook(client, client_data)
+
+        assert company_contacts(db) == [
+            contact_dict(moved),
+            contact_dict(ADMIN, tc2_admin_id=None, tc2_admin_active=False),
+        ]
+
 
 class TestTC2AdminActiveInPipedrive:
     @patch('app.pipedrive.tasks.get_session')
@@ -257,10 +320,12 @@ class TestTC2AdminActiveInPipedrive:
     @patch('app.pipedrive.tasks.get_session')
     @patch('app.pipedrive.tasks.api.create_person', new_callable=AsyncMock)
     async def test_person_without_tc2_admin_active_options_sends_no_value(
-        self, mock_create_person, mock_get_session, db, test_company, monkeypatch
+        self, mock_create_person, mock_get_session, db, test_company
     ):
-        """With no option ids configured for the field, tc2_admin_active isn't sent"""
-        monkeypatch.setitem(field_mappings.CONTACT_PD_ENUM_OPTION_MAP, 'tc2_admin_active', {})
+        """
+        Until the field's option ids are filled in for the Pipedrive account, which has to happen after the field is
+        made, tc2_admin_active isn't sent
+        """
         mock_get_session.return_value = SessionMock(db)
         mock_create_person.return_value = {'data': {'id': 901}}
         contact = db.create(
@@ -270,3 +335,37 @@ class TestTC2AdminActiveInPipedrive:
         await sync_person(contact.id)
 
         assert CONTACT_PD_FIELD_MAP['tc2_admin_active'] not in mock_create_person.call_args.args[0]['custom_fields']
+
+
+class TestTC2AdminMarketingStatus:
+    @patch('app.pipedrive.tasks.get_session')
+    @patch('app.pipedrive.tasks.api.create_person', new_callable=AsyncMock)
+    async def test_only_the_admin_who_signed_up_is_subscribed_to_marketing(
+        self, mock_create_person, mock_get_session, db, test_company
+    ):
+        """
+        A new person for the admin who signed the company up is subscribed to marketing, as the signup's contact always
+        was; the company's other admins never agreed to it, so they get no marketing status
+        """
+        test_company.signup_email = 'Owner@Example.com'
+        db.add(test_company)
+        db.commit()
+        mock_get_session.return_value = SessionMock(db)
+        mock_create_person.side_effect = [{'data': {'id': 901}}, {'data': {'id': 902}}]
+
+        sent = {}
+        for admin in (OWNER, ADMIN):
+            contact = db.create(
+                Contact(
+                    company_id=test_company.id,
+                    tc2_admin_id=admin['id'],
+                    tc2_admin_active=True,
+                    tc2_admin_email=admin['email'],
+                    last_name=admin['last_name'],
+                    email=admin['email'],
+                )
+            )
+            await sync_person(contact.id)
+            sent[admin['email']] = mock_create_person.call_args.args[0].get('marketing_status')
+
+        assert sent == {OWNER['email']: 'subscribed', ADMIN['email']: None}

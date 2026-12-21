@@ -155,6 +155,7 @@ async def sync_person(contact_id: int, recreate_on_404: bool = False):
             logger.info(f'Contact {contact_id} is marked as deleted, skipping sync')
             return
         person_data = _contact_to_person_data(contact, db)
+        subscribe_to_marketing = _subscribes_to_marketing(contact, db.get(Company, contact.company_id))
         pd_person_id = contact.pd_person_id
 
     if pd_person_id:
@@ -182,7 +183,8 @@ async def sync_person(contact_id: int, recreate_on_404: bool = False):
             return
         try:
             # Only on create — PD allows each status transition once, don't overwrite manual unsubscribes.
-            person_data['marketing_status'] = 'subscribed'
+            if subscribe_to_marketing:
+                person_data['marketing_status'] = 'subscribed'
             result = await api.create_person(person_data)
             new_pd_person_id = result['data']['id']
 
@@ -482,6 +484,16 @@ def _mark_deleted_after_404(
                 f'Pipedrive no longer has {pd_id_field} {pd_id}, marking {model.__name__} {hermes_id} deleted'
             )
             mark_deleted_from_pipedrive(db, obj, pd_id_field)
+
+
+def _subscribes_to_marketing(contact: Contact, company: Company | None) -> bool:
+    """
+    Whether a new person for the contact is subscribed to marketing. A contact from before TC2 sent admins is, as it
+    always was; of a company's TC2 admins only the one who signed the company up is, as the others never agreed to it.
+    """
+    if contact.tc2_admin_email is None:
+        return True
+    return bool(company and company.signup_email) and contact.tc2_admin_email.lower() == company.signup_email.lower()
 
 
 def _bool_to_pd_enum_option(options: dict | None, value: bool) -> int | None:
