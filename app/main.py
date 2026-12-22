@@ -21,6 +21,11 @@ if settings.logfire_token:
         token=settings.logfire_token,
         service_name='hermes',
         environment=settings.logfire_environment,
+        # Spans go to Logfire only. The console exporter writes spans straight to
+        # stdout and raises BrokenPipeError when the Heroku log stream closes,
+        # which Sentry reports as "Exception while exporting Span". App logs still
+        # reach stdout through the stdlib StreamHandler in app/core/logging.py.
+        console=False,
     )
     # Send stdlib logging records to Logfire as well as stdout. Without this every
     # logger.error (including swallowed webhook processing errors) is only visible
